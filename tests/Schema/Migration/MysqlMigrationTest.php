@@ -22,6 +22,11 @@ final class MysqlMigrationTest extends MigrationScenarios
         return new MysqlTestConfig();
     }
 
+    protected function refusesLongKeys(): bool
+    {
+        return true;
+    }
+
     protected function reset(): void
     {
         $this->db->exec('SET FOREIGN_KEY_CHECKS = 0');

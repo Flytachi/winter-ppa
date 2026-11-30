@@ -16,6 +16,7 @@ use PHPUnit\Framework\TestCase;
 
 require_once __DIR__ . '/Fixtures/SchemaFixtures.php';
 require_once __DIR__ . '/Fixtures/NotImported.php';
+require_once __DIR__ . '/Fixtures/IndexEntities.php';
 
 /**
  * What `db snapshot` records, and what it refuses: it never guesses a rename, never drops
@@ -346,6 +347,15 @@ final class SchemaDiffTest extends TestCase
             ['op' => 'addColumn', 'table' => 'orders', 'column' => ['name' => 'status']],
         ]));
         self::assertSame('indexes', SchemaSnapshot::defaultName([['op' => 'addIndex', 'table' => 'orders', 'name' => 'x', 'sql' => '']]));
+    }
+
+    public function test_the_first_version_is_named_init_the_next_ones_after_their_changes(): void
+    {
+        $first = SchemaSnapshot::write($this->history, $this->diff(['articles' => F\ArticleBare::class]), 'pgsql');
+        $next = SchemaSnapshot::write($this->history, $this->diff(['articles' => F\ArticleBare::class, 'notes' => F\NoteBare::class]), 'pgsql');
+
+        self::assertSame('V001_init.json', basename($first['files'][0]));
+        self::assertSame('V002_create_notes.json', basename($next['files'][0]));
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────

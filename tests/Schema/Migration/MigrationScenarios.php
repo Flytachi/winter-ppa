@@ -388,6 +388,49 @@ abstract class MigrationScenarios extends TestCase
         self::assertEqualsCanonicalizing($built, $this->indexNames($articles));
     }
 
+    /** MySQL, not MariaDB: keys no TEXT / BLOB / JSON, none over 3072 bytes. */
+    protected function refusesLongKeys(): bool
+    {
+        return false;
+    }
+
+    public function test_an_index_mysql_would_refuse_is_refused_before_anything_of_it_runs(): void
+    {
+        $notes = ($this->tableSchema() !== null ? $this->tableSchema() . '.' : '') . 'notes';
+
+        // Upgrade: the table, then its indexes.
+        $this->snapshot(['notes' => F\NoteBare::class], 'bare');
+        $this->migrator()->migrate();
+        $this->snapshot(['notes' => F\NoteKeyed::class], 'keys');
+        if (!$this->refusesLongKeys()) {
+            self::assertSame('applied', $this->migrator()->migrate()[0]['action']);
+            self::assertSame([], $this->differences());
+            self::assertEqualsCanonicalizing(['notes_body_idx', 'notes_title_idx'], $this->indexNames($notes));
+            return;
+        }
+        self::assertCount(2, $this->migrator()->status()['problems']);       // what --dry shows
+        try {
+            $this->migrator()->migrate();
+            self::fail('migrate ran a version MySQL refuses midway');
+        } catch (SchemaException $e) {
+            self::assertStringContainsString('V002_keys: notes: notes_body_idx: body is TEXT', $e->getMessage());
+            self::assertStringContainsString('notes_title_idx: its key is up to 4000 bytes', $e->getMessage());
+            self::assertStringContainsString('none of it runs', $e->getMessage());
+        }
+        self::assertSame(['V001'], array_keys($this->rows()));               // not even a failed row
+        self::assertSame([], $this->indexNames($notes));
+
+        // Fresh: refused as well — no table made.
+        $this->reset();
+        try {
+            $this->migrator()->migrate();
+            self::fail('migrate created a database MySQL refuses midway');
+        } catch (SchemaException $e) {
+            self::assertStringContainsString('V002_keys: notes: notes_body_idx', $e->getMessage());
+        }
+        self::assertFalse(new SchemaInspector($this->db, $this->driver)->hasTable($notes));
+    }
+
     /** @return list<string> */
     protected function indexNames(string $table): array
     {

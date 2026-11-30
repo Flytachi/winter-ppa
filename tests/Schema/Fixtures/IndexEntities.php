@@ -14,7 +14,7 @@ use Flytachi\Winter\Ppa\Mapping\Attributes\Hybrid\Id;
 use Flytachi\Winter\Ppa\Mapping\Attributes\Idx\Index;
 use Flytachi\Winter\Ppa\Mapping\Attributes\Idx\Primary;
 use Flytachi\Winter\Ppa\Mapping\Attributes\Idx\Unique;
-use Flytachi\Winter\Ppa\Mapping\Attributes\Primal\{Integer, Json, Varchar};
+use Flytachi\Winter\Ppa\Mapping\Attributes\Primal\{Integer, Json, Text, Varchar};
 use Flytachi\Winter\Ppa\Mapping\Attributes\Sub\AutoIncrement;
 use Flytachi\Winter\Ppa\Mapping\Constants\{FKAction, IndexMethod};
 
@@ -212,4 +212,34 @@ class ArticleIdInTwo
     #[Varchar(20)]
     #[Primary]
     public string $lang = 'en';
+}
+
+/** A text and a long VARCHAR, no index yet. */
+#[Table]
+class NoteBare
+{
+    #[Id]
+    public ?int $id = null;
+
+    #[Text]
+    public ?string $body = null;
+
+    #[Varchar(1000)]
+    public string $title = '';
+}
+
+/** The same, indexed: MySQL keys neither — TEXT has no key length, VARCHAR(1000) is 4000 bytes. */
+#[Table]
+class NoteKeyed
+{
+    #[Id]
+    public ?int $id = null;
+
+    #[Text]
+    #[Index]
+    public ?string $body = null;
+
+    #[Varchar(1000)]
+    #[Index]
+    public string $title = '';
 }

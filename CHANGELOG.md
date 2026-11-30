@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **MySQL: an index the server refuses stopped a version midway.** MySQL keys no TEXT / BLOB
+  without a prefix length (error 1170), no JSON column (3152), no key over 3072 bytes (1071 — a
+  `VARCHAR(1000)` in utf8mb4): the version's table was made, its index failed, and the version,
+  recorded `failed`, failed the same way at every run. `SchemaMigrator` now knows the
+  server and refuses such a version before any of it runs — `status()` lists it in `problems`,
+  so `call db migrate --dry` says `WOULD FAIL`. MariaDB builds these indexes (by a prefix of the
+  value, a unique one by a hash) and is not refused. `snapshot` has no connection and cannot tell
+  the two apart: it records the version and says so in a notice. The check is
+  `SchemaCheck::mysqlKey()`.
+
+### Changed
+
+- **The first version is named `init`** — `V001_init.json` — when no name is given: it is the
+  whole schema, and a name from its changes said only the first tables of it
+  (`V001_create_users_create_orders`). The next versions are named from their changes, as
+  before; `--name` names any of them.
+- **The 2.0.0 entry of the new HASH / GIN / GiST index names** moved from *Fixed* to *Changed*,
+  marked ⚠️: a database of 4.x has them under the old name — `baseline` does not recognise it
+  until the index is renamed.
+
 ## [2.0.0] — 2026-11-24
 
 ### Added
@@ -108,6 +130,12 @@ All notable changes to this project are documented here. The format follows
 - ⚠️ **Requires `flytachi/winter-cdo` ^4.2** — its SQLite connection checks foreign keys
   (`PRAGMA foreign_keys = ON`): what the entities declare as a key holds on SQLite too, and the
   migrator's table rebuilds keep every row pointing at one.
+- ⚠️ **An index of another method than B-tree has it in its name** — `orders_note_gin_idx`,
+  `users_email_hash_idx` — so a column may have a B-tree and a GIN index side by side: both were
+  `<table>_<column>_idx`, the second failed with "already exists" and the schema model kept one.
+  B-tree and unique names are as they were. **An existing HASH / GIN / GiST index gets a new
+  name**: the next snapshot records it dropped and made again; `call db migrate` of 4.x makes the
+  new one beside the old — drop the old by hand.
 
 ### Fixed
 
@@ -146,12 +174,6 @@ All notable changes to this project are documented here. The format follows
   history in another folder (a release beside the old one), or a class an autoloader loaded
   first. The same code is the class already there; other code under a name already taken is
   said, with what to do.
-- **An index of another method than B-tree has it in its name** — `orders_note_gin_idx`,
-  `users_email_hash_idx` — so a column may have a B-tree and a GIN index side by side: both were
-  `<table>_<column>_idx`, the second failed with "already exists" and the schema model kept one.
-  B-tree and unique names are as they were. **An existing HASH / GIN / GiST index gets a new
-  name**: the next snapshot records it dropped and made again; `call db migrate` of 4.x makes the
-  new one beside the old — drop the old by hand.
 - **MySQL / MariaDB: `method:` wrote invalid SQL** (`ON t USING HASH (c)`, a syntax error) — and
   with the right one InnoDB builds a B-tree all the same. The index is now a B-tree, said by a
   notice; GIN / GiST are refused. An operator class, written into the column list (a syntax error

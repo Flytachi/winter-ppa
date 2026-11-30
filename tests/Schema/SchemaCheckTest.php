@@ -54,6 +54,33 @@ final class SchemaCheckTest extends TestCase
         self::assertStringContainsString('INCLUDE (id) is PostgreSQL\'s — left out on mysql', $notices);
     }
 
+    public function test_a_key_mysql_refuses_is_said_at_snapshot_and_recorded(): void
+    {
+        $mysql = $this->check(F\NoteKeyed::class, 'mysql');
+        $notices = implode("\n", $mysql['notices']);
+
+        self::assertSame([], $mysql['errors']);                 // MariaDB builds it: no refusal here
+        self::assertStringContainsString('articles_body_idx: body is TEXT, and MySQL keys it only by a prefix length (error 1170)', $notices);
+        self::assertStringContainsString('articles_title_idx: its key is up to 4000 bytes (title VARCHAR(1000)', $notices);
+        self::assertStringContainsString('on MySQL `call db migrate` refuses the version', $notices);
+        foreach (['pgsql', 'sqlite'] as $driver) {
+            self::assertSame(['errors' => [], 'notices' => []], $this->check(F\NoteKeyed::class, $driver), $driver);
+        }
+    }
+
+    public function test_what_mysql_keys_and_what_it_does_not(): void
+    {
+        $key = fn(array $types) => SchemaCheck::mysqlKey($types, array_keys($types));
+
+        self::assertNull($key(['a' => 'VARCHAR(255)', 'b' => 'INT']));
+        self::assertNull($key(['a' => 'VARCHAR(768)']));                            // 3072 bytes: the limit itself
+        self::assertStringContainsString('error 1071', (string) $key(['a' => 'VARCHAR(500)', 'b' => 'VARCHAR(400)']));
+        self::assertStringContainsString('error 1170', (string) $key(['a' => 'INT', 'b' => 'LONGTEXT']));
+        self::assertStringContainsString('error 1170', (string) $key(['a' => 'MEDIUMBLOB']));
+        self::assertStringContainsString('error 3152', (string) $key(['a' => 'JSON']));
+        self::assertNull($key(['a' => 'VARBINARY(3000)']));                          // bytes, not characters
+    }
+
     public function test_sqlite_builds_one_kind_of_index_and_says_so(): void
     {
         $notices = implode("\n", $this->check(F\ArticlePortable::class, 'sqlite')['notices']);

@@ -109,6 +109,11 @@ final class SchemaCheck
                     $errors[] = "{$name}: MySQL / MariaDB have no {$i->method->name} index — keep it to a PostgreSQL "
                         . 'database, or use a B-tree.';
                 }
+                $key = self::mysqlKey($types, array_values($i->columns));
+                if ($key !== null) {
+                    $notices[] = "{$name}: {$key}. MariaDB builds it; on MySQL "
+                        . '`call db migrate` refuses the version, before any of it runs.';
+                }
                 if ($i->where !== null) {
                     $unique
                         ? $errors[] = "{$name}: MySQL / MariaDB have no partial index — without WHERE {$i->where} the "
@@ -260,6 +265,47 @@ final class SchemaCheck
             }
         }
         return $errors;
+    }
+
+    /**
+     * Why MySQL will not build an index of these columns — `null` when it will. MySQL keys a
+     * TEXT / BLOB only by a prefix length (error 1170), which an entity does not give; a JSON
+     * column not at all (3152); and a key is at most 3072 bytes (1071) — a VARCHAR counted at 4
+     * bytes a character (utf8mb4, the server's default). MariaDB builds all three, by a prefix
+     * of the value — and a unique one over the whole value, by a hash.
+     *
+     * @param array<string, string> $types Column => its type, as the model keeps it.
+     * @param list<string> $columns The index's columns.
+     */
+    public static function mysqlKey(array $types, array $columns): ?string
+    {
+        $bytes = 0;
+        $counted = [];
+        foreach ($columns as $column) {
+            $type = strtoupper(trim($types[$column] ?? ''));
+            if (preg_match('/^(TINY|MEDIUM|LONG)?(TEXT|BLOB)\b/', $type)) {
+                return "{$column} is {$type}, and MySQL keys it only by a prefix length (error 1170) — make it "
+                    . '#[Varchar(n)], or leave the index to the other servers';
+            }
+            if (preg_match('/^JSON\b/', $type)) {
+                return "{$column} is JSON, and MySQL keys it only through a generated column (error 3152) — leave the "
+                    . 'index to the other servers';
+            }
+            if (preg_match('/^(VAR)?CHAR(ACTER)?\s*\((\d+)\)/', $type, $m)) {
+                $bytes += 4 * (int) $m[3];
+                $counted[] = "{$column} {$type}";
+            } elseif (preg_match('/^(VAR)?BINARY\s*\((\d+)\)/', $type, $m)) {
+                $bytes += (int) $m[2];
+                $counted[] = "{$column} {$type}";
+            } else {
+                $bytes += 8;
+            }
+        }
+        if ($bytes > 3072) {
+            return "its key is up to {$bytes} bytes (" . implode(', ', $counted) . ' — 4 bytes a character in '
+                . 'utf8mb4), and MySQL keys at most 3072 (error 1071) — make the VARCHAR shorter';
+        }
+        return null;
     }
 
     private static function what(Index $i): string

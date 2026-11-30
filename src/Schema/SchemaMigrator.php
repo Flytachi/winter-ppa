@@ -25,7 +25,8 @@ use Psr\Log\NullLogger;
  *
  * Refused before anything runs: a version applied here whose files changed since, a version
  * applied here whose files are gone, a version older than the last applied one that was
- * never applied (it arrived late — give it a newer version).
+ * never applied (it arrived late — give it a newer version); on MySQL, a version with an
+ * index the server would refuse midway ({@see SchemaCheck::mysqlKey()}) — MariaDB builds it.
  *
  * The whole run holds the schema lock ({@see SchemaHistory::lock()}).
  */
@@ -36,6 +37,9 @@ final class SchemaMigrator
 
     /** The connection's database, on MySQL / MariaDB: asked once, when needed. */
     private ?string $database = null;
+
+    /** Whether the `mysql` driver's server is MariaDB: asked once, when needed. */
+    private ?bool $mariaDb = null;
 
     public function __construct(
         private readonly CDO $db,
@@ -66,7 +70,7 @@ final class SchemaMigrator
     {
         $versions = $this->directory->versions($this->driver);
         $rows = $this->history->rows();
-        $problems = $this->problems($versions, $rows);
+        $problems = $this->problems($versions, $rows) ?: $this->refusedKeys($versions, $rows);
         if ($versions === []) {
             $state = 'empty';
         } elseif ($rows === []) {
@@ -104,7 +108,8 @@ final class SchemaMigrator
             : "{$this->label}: still waiting for the schema lock — " . self::seconds($waited)));
         try {
             $rows = $this->history->rows();
-            $problems = $this->problems($versions, $rows);
+            // The keys after: they fold the history, which must add up first.
+            $problems = $this->problems($versions, $rows) ?: $this->refusedKeys($versions, $rows);
             if ($problems !== []) {
                 throw new SchemaException("{$this->label}: " . implode(' ', $problems));
             }
@@ -332,6 +337,59 @@ final class SchemaMigrator
             }
         }
         return $problems;
+    }
+
+    /**
+     * MySQL, not MariaDB: an index the server refuses — TEXT, BLOB or JSON in its key, a key
+     * over 3072 bytes. `snapshot` cannot tell the two servers apart (it has no connection) and
+     * only says so; here the server is known, and the run is refused before anything of it
+     * runs — not a version stopped midway with its table made and its index failed. A fresh
+     * database is checked against the last model, any other after each version it lacks.
+     *
+     * @return list<string>
+     */
+    private function refusedKeys(array $versions, array $rows): array
+    {
+        if ($versions === [] || $this->driver !== 'mysql' || $this->isMariaDb()) {
+            return [];
+        }
+        $checks = [];
+        if ($rows === [] && !$this->anyTable($versions)) {
+            $checks[] = [end($versions), SchemaModel::fold($versions)];
+        } else {
+            foreach ($this->pending($versions, $rows) as $v) {
+                $checks[] = [$v, SchemaModel::fold(array_slice($versions, 0, array_search($v, $versions, true) + 1))];
+            }
+        }
+        $problems = [];
+        $seen = [];
+        foreach ($checks as [$v, $model]) {
+            foreach ($model as $table => $t) {
+                $types = array_map(fn(array $c) => $c['type'], $t['columns']);
+                foreach ($t['indexes'] as $index => $sql) {
+                    if (isset($seen[$index]) || !preg_match('/\(([^()]*)\)\s*$/', $sql, $m)) {
+                        continue;
+                    }
+                    $columns = array_map(fn(string $c) => preg_split('/\s+/', trim($c))[0], explode(',', $m[1]));
+                    $why = SchemaCheck::mysqlKey($types, $columns);
+                    if ($why !== null) {
+                        $seen[$index] = true;
+                        $problems[] = "{$v->label()}: {$table}: {$index}: {$why}. On MySQL the version would stop "
+                            . 'midway at it, so none of it runs — change the entity and record the version again '
+                            . '(remove its file while no database has applied it).';
+                    }
+                }
+            }
+        }
+        return $problems;
+    }
+
+    private function isMariaDb(): bool
+    {
+        return $this->mariaDb ??= str_contains(
+            strtolower((string) $this->db->query('SELECT VERSION()')->fetchColumn()),
+            'mariadb',
+        );
     }
 
     /** @return list<SchemaVersionFile> Versions not applied, a failed one first. */

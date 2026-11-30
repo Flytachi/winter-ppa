@@ -101,7 +101,8 @@ final class SchemaSnapshot
             );
         }
         $version = $dir->nextVersion();
-        $name ??= self::defaultName($diff->changes);
+        // The first version is the whole schema — `init`, not its first three tables.
+        $name ??= $version === SchemaVersionFile::versionOf(1) ? 'init' : self::defaultName($diff->changes);
         $code = $custom ? self::skeleton($version, $name, $diff->changes, $namespace) : null;
         return ['version' => $version, 'files' => $dir->write($version, $name, $driver, $diff->changes, $code)];
     }
