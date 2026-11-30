@@ -29,7 +29,7 @@ final class SchemaSql
             return [];
         }
         if ($c['op'] === 'createSchema') {
-            return ["CREATE SCHEMA {$c['name']}"];
+            return ["CREATE SCHEMA IF NOT EXISTS {$c['name']}"];
         }
         if ($c['op'] === 'createExtension') {
             return [$c['sql']];
@@ -100,7 +100,7 @@ final class SchemaSql
     {
         $first = [];
         foreach ($objects['schemas'] ?? [] as $schema) {
-            $first[] = "CREATE SCHEMA {$schema}";
+            $first[] = "CREATE SCHEMA IF NOT EXISTS {$schema}";
         }
         array_push($first, ...array_values($objects['extensions'] ?? []));
         $tables = [];

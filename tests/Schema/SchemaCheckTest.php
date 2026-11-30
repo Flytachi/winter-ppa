@@ -178,7 +178,7 @@ final class SchemaCheckTest extends TestCase
         self::assertTrue($again->isEmpty(), 'recorded once');
 
         $fresh = SchemaSql::create(SchemaModel::fold($dir->versions()), 'pgsql', SchemaModel::objects($dir->versions()));
-        self::assertSame(['CREATE SCHEMA shop', 'CREATE EXTENSION IF NOT EXISTS "pg_trgm"'], array_slice($fresh, 0, 2));
+        self::assertSame(['CREATE SCHEMA IF NOT EXISTS shop', 'CREATE EXTENSION IF NOT EXISTS "pg_trgm"'], array_slice($fresh, 0, 2));
         self::assertStringStartsWith('CREATE TABLE shop.articles', $fresh[2]);
     }
 
@@ -258,6 +258,59 @@ final class SchemaCheckTest extends TestCase
     // ── Helpers ─────────────────────────────────────────────────────────────
 
     /** @return array{errors: list<string>, notices: list<string>} */
+    // ── Foreign keys without a schema (PostgreSQL) ──────────────────────────
+
+    /** @return array<string, string> constraint name => its statement */
+    private function foreignKeys(array $tables, string $table): array
+    {
+        return SchemaModel::declared($tables, 'pgsql')['model'][$table]['constraints'] ?? [];
+    }
+
+    public function test_a_key_without_a_schema_names_the_table_of_the_entities_in_its_schema(): void
+    {
+        $tables = F\SchemaFixtures::tables('pgsql', ['customers' => F\CustomerV1::class, 'orders' => F\OrderV3::class], 'subscription');
+
+        self::assertStringContainsString(
+            'REFERENCES subscription.customers(id)',
+            $this->foreignKeys($tables, 'subscription.orders')['fk_orders_customer_id']['sql'],
+        );
+        self::assertSame([], SchemaCheck::tables($tables, 'pgsql')['errors']);
+    }
+
+    public function test_public_and_a_named_schema_and_a_table_of_no_entity_are_left_as_written(): void
+    {
+        // public: as the server finds it — and as every key recorded before was written.
+        $public = F\SchemaFixtures::tables('pgsql', ['customers' => F\CustomerV1::class, 'orders' => F\OrderV3::class], 'public');
+        self::assertStringContainsString('REFERENCES customers(id)', $this->foreignKeys($public, 'public.orders')['fk_orders_customer_id']['sql']);
+
+        // A schema named on purpose — even with a customers of the entities beside it.
+        $named = F\SchemaFixtures::tables('pgsql', ['customers' => F\CustomerV1::class, 'orders' => F\OrderOfElsewhere::class], 'subscription');
+        self::assertStringContainsString('REFERENCES internal_service.customers(id)', $this->foreignKeys($named, 'subscription.orders')['fk_orders_customer_id']['sql']);
+
+        // No entity of that name: the server's search_path decides, as before.
+        $alone = F\SchemaFixtures::tables('pgsql', ['orders' => F\OrderV3::class], 'subscription');
+        self::assertStringContainsString('REFERENCES customers(id)', $this->foreignKeys($alone, 'subscription.orders')['fk_orders_customer_id']['sql']);
+
+        // MySQL: the database of the connection, given at migrate.
+        $mysql = F\SchemaFixtures::tables('mysql', ['customers' => F\CustomerV1::class, 'orders' => F\OrderV3::class], 'subscription');
+        self::assertStringContainsString('REFERENCES customers(id)', SchemaModel::declared($mysql, 'mysql')['model']['subscription.orders']['constraints']['fk_orders_customer_id']['sql']);
+    }
+
+    public function test_a_key_to_a_name_of_two_schemas_is_refused(): void
+    {
+        $tables = [
+            ...F\SchemaFixtures::tables('pgsql', ['customers' => F\CustomerV1::class], 'admin'),
+            ...F\SchemaFixtures::tables('pgsql', ['customers' => F\CustomerV1::class, 'orders' => F\OrderV3::class], 'subscription'),
+        ];
+
+        self::assertSame(
+            ["subscription.orders.customer_id: the foreign key names customers, and the entities have admin.customers and "
+                . "subscription.customers — name the schema: #[ForeignKey('admin.customers', …)]."],
+            SchemaCheck::tables($tables, 'pgsql')['errors'],
+        );
+        self::assertSame([], SchemaCheck::tables($tables, 'mysql')['errors']);
+    }
+
     private function check(string $class, string $driver, array $extensions = []): array
     {
         return SchemaCheck::tables(F\SchemaFixtures::tables($driver, ['articles' => $class]), $driver, $extensions);

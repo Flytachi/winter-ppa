@@ -148,7 +148,7 @@ final class SchemaMigrator
         $t0 = hrtime(true);
         $model = SchemaModel::fold($versions);
         $this->transaction(function () use ($model, $versions): void {
-            foreach (SchemaSql::create($model, $this->driver, SchemaModel::objects($versions)) as $sql) {
+            foreach (SchemaSql::create($model, $this->driver, $this->missingObjects($versions)) as $sql) {
                 $this->run($sql);
             }
             $this->inspector->forget();
@@ -164,6 +164,28 @@ final class SchemaMigrator
             . count($versions) . ' version(s) recorded'
         );
         return self::actions($versions, 'created');
+    }
+
+    /**
+     * The schemas and extensions of the versions that the database does not have yet. A fresh
+     * database may have some: the config's schema (made with the history, or by whoever gave
+     * the user it), an extension a DBA installed — not made again, as an upgrade does not.
+     *
+     * @return array{schemas: list<string>, extensions: array<string, string>}
+     */
+    private function missingObjects(array $versions): array
+    {
+        $objects = SchemaModel::objects($versions);
+        $objects['schemas'] = array_values(array_filter(
+            $objects['schemas'],
+            fn(string $s) => !$this->inspector->isApplied(['op' => 'createSchema', 'name' => $s]),
+        ));
+        $objects['extensions'] = array_filter(
+            $objects['extensions'],
+            fn(string $name) => !$this->inspector->isApplied(['op' => 'createExtension', 'name' => $name]),
+            ARRAY_FILTER_USE_KEY,
+        );
+        return $objects;
     }
 
     /**

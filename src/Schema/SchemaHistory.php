@@ -53,6 +53,16 @@ final class SchemaHistory
     /** Creates the table when it is not there — without an error in the server's log. */
     public function ensure(): void
     {
+        // PostgreSQL: the history is in the config's schema, which a fresh database does not
+        // have yet — its CREATE SCHEMA is in the versions, run after this table. Looked for
+        // first: a user without CREATE on the database migrates a schema made for it.
+        if ($this->driver === 'pgsql' && $this->schema !== null && $this->schema !== '') {
+            $have = $this->db->prepare('SELECT 1 FROM information_schema.schemata WHERE schema_name = ?');
+            $have->execute([$this->schema]);
+            if ($have->fetchColumn() === false) {
+                $this->db->exec("CREATE SCHEMA IF NOT EXISTS {$this->schema}");
+            }
+        }
         $text = $this->driver === 'mysql' ? 'LONGTEXT' : 'TEXT';
         $this->db->exec(
             'CREATE TABLE IF NOT EXISTS ' . $this->name() . " (

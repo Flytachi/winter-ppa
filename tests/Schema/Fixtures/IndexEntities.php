@@ -243,3 +243,15 @@ class NoteKeyed
     #[Index]
     public string $title = '';
 }
+
+/** A key to a table of another service's schema, named on purpose. */
+#[Table]
+class OrderOfElsewhere
+{
+    #[Id]
+    public ?int $id = null;
+
+    #[Integer]
+    #[ForeignKey('internal_service.customers', 'id')]
+    public ?int $customer_id = null;
+}

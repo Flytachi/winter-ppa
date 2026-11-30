@@ -6,6 +6,7 @@ namespace Flytachi\Winter\Ppa\Tests\Schema\Migration;
 
 use Flytachi\Winter\Cdo\Config\Common\DbConfigInterface;
 use Flytachi\Winter\Ppa\Mapping\Structure\Extension;
+use Flytachi\Winter\Ppa\Schema\SchemaMigrator;
 use Flytachi\Winter\Ppa\Schema\SchemaSnapshot;
 use Flytachi\Winter\Ppa\Tests\Schema\Fixtures as F;
 use Flytachi\Winter\Ppa\Tests\Schema\Fixtures\PgTestConfig;
@@ -77,6 +78,67 @@ final class PgMigrationTest extends MigrationScenarios
 
         self::assertSame('applied', $this->migrator()->migrate()[0]['action']);
         self::assertSame([], $this->differences());
+    }
+
+    /**
+     * The config's own schema (`$schema = 'subscription'`): the history is in it, and so are
+     * the tables. A fresh database has no such schema — the history needs it before the
+     * versions make it — or has it already, made for the service by a DBA. Both migrate.
+     */
+    public function test_a_fresh_database_in_the_configs_schema_with_the_schema_or_without(): void
+    {
+        $diff = SchemaSnapshot::diff($this->history, F\SchemaFixtures::tables('pgsql', ['customers' => F\CustomerV1::class], 'subscription'), 'pgsql');
+        self::assertSame([], $diff->errors);
+        SchemaSnapshot::write($this->history, $diff, 'pgsql');
+        $migrator = fn() => new SchemaMigrator($this->db, 'pgsql', $this->history, self::OWNER, 'subscription', label: 'MainDbConfig');
+        $tables = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'subscription' ORDER BY 1";
+
+        try {
+            foreach (['without the schema' => false, 'with it made before' => true] as $case => $made) {
+                $this->db->exec('DROP SCHEMA IF EXISTS subscription CASCADE');
+                if ($made) {
+                    $this->db->exec('CREATE SCHEMA subscription');
+                }
+                self::assertSame('created', $migrator()->migrate()[0]['action'], $case);
+                self::assertSame(['customers', 'winter_ppa_schema_history'], $this->col($tables), $case);
+                self::assertSame([], $migrator()->migrate(), "{$case}: up to date after");
+            }
+        } finally {
+            $this->db->exec('DROP SCHEMA IF EXISTS subscription CASCADE');
+        }
+    }
+
+    /**
+     * `#[ForeignKey('customers', 'id')]` with the tables in the config's schema: the key is to
+     * `subscription.customers`, where the repository put it — not to a `customers` the server
+     * would look for in `public`. A fresh database and an upgrade.
+     */
+    public function test_a_key_without_a_schema_finds_its_table_in_the_configs_schema(): void
+    {
+        $migrator = fn() => new SchemaMigrator($this->db, 'pgsql', $this->history, self::OWNER, 'subscription', label: 'MainDbConfig');
+        $record = function (array $map): void {
+            $diff = SchemaSnapshot::diff($this->history, F\SchemaFixtures::tables('pgsql', $map, 'subscription'), 'pgsql');
+            self::assertSame([], $diff->errors);
+            SchemaSnapshot::write($this->history, $diff, 'pgsql');
+        };
+        try {
+            $this->db->exec('DROP SCHEMA IF EXISTS subscription CASCADE');
+            // Upgrade: the key comes with V002.
+            $record(['customers' => F\CustomerV1::class, 'orders' => F\OrderV1::class]);
+            $migrator()->migrate();
+            $record(['customers' => F\CustomerV1::class, 'orders' => F\OrderV3::class]);
+            self::assertSame('applied', $migrator()->migrate()[0]['action']);
+
+            // Fresh: the same history at once.
+            $this->db->exec('DROP SCHEMA subscription CASCADE');
+            self::assertSame('created', $migrator()->migrate()[0]['action']);
+            self::assertSame(['subscription.customers'], $this->col(
+                "SELECT confrelid::regclass::text FROM pg_constraint WHERE conname = 'fk_orders_customer_id'",
+            ));
+            $this->assertRefused('INSERT INTO subscription.orders (customer_id) VALUES (42)', 'foreign key');
+        } finally {
+            $this->db->exec('DROP SCHEMA IF EXISTS subscription CASCADE');
+        }
     }
 
     /** A version of the entities in the schema `shop`, with the config's extensions. */

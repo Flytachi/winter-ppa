@@ -8,6 +8,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **PostgreSQL: a fresh database could not be migrated with the config's schema**
+  (`$this->schema = 'subscription'`). The history table is made first, in that schema, which
+  the versions make only after it — "schema subscription does not exist"; and a schema made by
+  hand failed the next step, the versions' `CREATE SCHEMA` — "already exists". The history now
+  makes its schema when it is not there; a fresh database makes only the schemas and extensions
+  it does not have, and a version's schema is `CREATE SCHEMA IF NOT EXISTS`.
+- **PostgreSQL: a foreign key without a schema pointed at `public`.** A repository puts its
+  table in the config's schema — `users` is `subscription.users` — but `#[ForeignKey('users',
+  'id')]` was written `REFERENCES users(id)`, which the server looks for by its search_path: "relation
+  users does not exist", the version rolled back. `snapshot` now writes the full name of the one
+  table of the entities so named (`REFERENCES subscription.users(id)`); a key to a name the
+  entities have in two schemas is refused — name the schema. Left as written: a name with its
+  schema (`'internal_service.users'`), a table in `public` (as every key recorded before), a
+  table of no entity, MySQL / MariaDB (`migrate` gives such a name the connection's database).
+  Versions already recorded do not change.
+
 - **MySQL: an index the server refuses stopped a version midway.** MySQL keys no TEXT / BLOB
   without a prefix length (error 1170), no JSON column (3152), no key over 3072 bytes (1071 — a
   `VARCHAR(1000)` in utf8mb4): the version's table was made, its index failed, and the version,

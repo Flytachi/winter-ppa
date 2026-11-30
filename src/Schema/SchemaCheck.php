@@ -47,6 +47,10 @@ final class SchemaCheck
     {
         $errors = [];
         $notices = [];
+        $tables = is_array($tables) ? $tables : iterator_to_array($tables, false);
+        if ($driver === 'pgsql') {
+            array_push($errors, ...self::ambiguousReferences($tables));
+        }
         foreach ($tables as $table) {
             $name = $table->getFullName();
             array_push($errors, ...self::reserved($table, $name, $driver));
@@ -249,14 +253,8 @@ final class SchemaCheck
      */
     private static function setDefault(Table $table, string $name): array
     {
-        $keys = array_map(fn(ForeignKey $k) => [$k->columnName, $k], $table->foreignKeys);
-        foreach ($table->columns as $column) {
-            if ($column->foreignKey !== null) {
-                $keys[] = [$column->name, $column->foreignKey];
-            }
-        }
         $errors = [];
-        foreach ($keys as [$column, $key]) {
+        foreach (self::foreignKeys($table) as [$column, $key]) {
             foreach (['UPDATE' => $key->onUpdate, 'DELETE' => $key->onDelete] as $on => $action) {
                 if ($action === FKAction::SET_DEFAULT) {
                     $errors[] = "{$name}.{$column}: ON {$on} SET DEFAULT is not kept by MySQL / MariaDB (InnoDB "
@@ -306,6 +304,46 @@ final class SchemaCheck
                 . 'utf8mb4), and MySQL keys at most 3072 (error 1071) — make the VARCHAR shorter';
         }
         return null;
+    }
+
+    /**
+     * PostgreSQL: a foreign key that names a table without a schema, when the entities have
+     * that name in two schemas — which one is meant the snapshot cannot tell
+     * ({@see SchemaModel::referencedTables()} names the one there is).
+     *
+     * @param list<Table> $tables
+     * @return list<string>
+     */
+    private static function ambiguousReferences(array $tables): array
+    {
+        $byName = [];
+        foreach ($tables as $table) {
+            $byName[$table->name][] = $table->getFullName();
+        }
+        $errors = [];
+        foreach ($tables as $table) {
+            foreach (self::foreignKeys($table) as [$column, $key]) {
+                $found = $byName[$key->referencedTable] ?? [];
+                if (!str_contains($key->referencedTable, '.') && count($found) > 1) {
+                    $errors[] = "{$table->getFullName()}.{$column}: the foreign key names {$key->referencedTable}, and "
+                        . 'the entities have ' . implode(' and ', $found) . ' — name the schema: '
+                        . "#[ForeignKey('{$found[0]}', …)].";
+                }
+            }
+        }
+        return $errors;
+    }
+
+    /** @return list<array{string, ForeignKey}> The table's foreign keys, with their columns. */
+    private static function foreignKeys(Table $table): array
+    {
+        $keys = array_map(fn(ForeignKey $k) => [(string) $k->columnName, $k], $table->foreignKeys);
+        foreach ($table->columns as $column) {
+            if ($column->foreignKey !== null) {
+                $keys[] = [$column->name, $column->foreignKey];
+            }
+        }
+        return $keys;
     }
 
     private static function what(Index $i): string

@@ -7,6 +7,7 @@ namespace Flytachi\Winter\Ppa\Schema;
 use Flytachi\Winter\Ppa\Mapping\Constants\IndexType;
 use Flytachi\Winter\Ppa\Mapping\Structure\Column;
 use Flytachi\Winter\Ppa\Mapping\Structure\Extension;
+use Flytachi\Winter\Ppa\Mapping\Structure\ForeignKey;
 use Flytachi\Winter\Ppa\Mapping\Structure\Table;
 
 /**
@@ -69,6 +70,8 @@ final class SchemaModel
         $model = [];
         $renamed = [];
         $entities = [];
+        $tables = is_array($tables) ? $tables : iterator_to_array($tables, false);
+        $references = $driver === 'pgsql' ? self::referencedTables($tables) : [];
         foreach ($tables as $table) {
             $name = $table->getFullName();
             if (isset($model[$name])) {
@@ -77,7 +80,7 @@ final class SchemaModel
                     . ($entities[$name] ?? '?') . ', ' . ($table->entity ?? '?') . ').'
                 );
             }
-            $model[$name] = self::table($table, $driver);
+            $model[$name] = self::table($table, $driver, $references);
             $schema = (string) $table->schema;
             if ($driver === 'pgsql' && $schema !== '' && $schema !== 'public') {
                 $schemas[$schema] = $schema;
@@ -123,8 +126,37 @@ final class SchemaModel
         ];
     }
 
-    /** One table of the model, from its structure. */
-    public static function table(Table $table, string $driver): array
+    /**
+     * PostgreSQL: the table a foreign key names without a schema, as the entities have it. A
+     * repository puts its table in the config's schema — `users` is `subscription.users` —
+     * while the server would look for `users` by its search_path (`public`). The name of the
+     * one table of the entities so named, when it is in a schema but `public`; two such tables
+     * are left to {@see SchemaCheck} (refused), none — a table of no entity — to the server.
+     *
+     * @param list<Table> $tables
+     * @return array<string, string> The bare name => the table's full name.
+     */
+    public static function referencedTables(array $tables): array
+    {
+        $byName = [];
+        foreach ($tables as $table) {
+            $byName[$table->name][$table->getFullName()] = (string) $table->schema;
+        }
+        $references = [];
+        foreach ($byName as $bare => $found) {
+            if (count($found) === 1 && !in_array(reset($found), ['', 'public'], true)) {
+                $references[$bare] = (string) array_key_first($found);
+            }
+        }
+        return $references;
+    }
+
+    /**
+     * One table of the model, from its structure.
+     *
+     * @param array<string, string> $references {@see referencedTables()}
+     */
+    public static function table(Table $table, string $driver, array $references = []): array
     {
         $name = $table->getFullName();
         $t = ['columns' => [], 'primaryKey' => [], 'indexes' => [], 'constraints' => []];
@@ -139,7 +171,7 @@ final class SchemaModel
             ]);
             array_push($indexes, ...$column->indexes);
             if ($column->foreignKey !== null) {
-                $sql = $column->foreignKey->toSql($name, $column->name, $driver);
+                $sql = self::qualified($column->foreignKey, $references)->toSql($name, $column->name, $driver);
                 $t['constraints'][self::constraintName($sql)] = ['kind' => 'foreign', 'sql' => $sql];
             }
             foreach ($column->checks as $check) {
@@ -160,13 +192,25 @@ final class SchemaModel
             $t['constraints'][self::constraintName($sql)] = ['kind' => 'check', 'sql' => $sql];
         }
         foreach ($table->foreignKeys as $fk) {
-            $sql = $fk->toSql($name, (string) $fk->columnName, $driver);
+            $sql = self::qualified($fk, $references)->toSql($name, (string) $fk->columnName, $driver);
             $t['constraints'][self::constraintName($sql)] = ['kind' => 'foreign', 'sql' => $sql];
         }
         $t['primaryKey'] = array_values(array_unique($t['primaryKey']));
         ksort($t['indexes']);
         ksort($t['constraints']);
         return $t;
+    }
+
+    /** The key with its table's full name, when {@see referencedTables()} knows it. */
+    private static function qualified(ForeignKey $fk, array $references): ForeignKey
+    {
+        $full = str_contains($fk->referencedTable, '.') ? null : ($references[$fk->referencedTable] ?? null);
+        if ($full === null) {
+            return $fk;
+        }
+        $fk = clone $fk;
+        $fk->referencedTable = $full;
+        return $fk;
     }
 
     /** A column as the model and the history keep it: these four keys, in this order. */
