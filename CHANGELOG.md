@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.1] — 2026-11-30
+
 ### Fixed
 
 - **PostgreSQL: a fresh database could not be migrated with the config's schema**
@@ -211,20 +213,6 @@ done steps are skipped, its code must be safe to repeat.
 
 **On SQLite** a table ALTER TABLE cannot change is rebuilt — its triggers and views, which ppa
 does not know, are not made again.
-
-### Known issues (not fixed yet, to decide)
-
-**`#[Unique(method: …)]` does not work.** The parameter is accepted, but `Unique::toObject()`
-always builds a `BTREE` index (`src/Mapping/Attributes/Idx/Unique.php`): asking for `HASH`, `GIN`
-or any other method silently gives a B-tree, and nothing says so. A unique index is a B-tree
-almost everywhere anyway — PostgreSQL supports `UNIQUE` on btree only, MySQL has HASH indexes
-in the MEMORY engine only — so the likely fix is to refuse a non-`BTREE` method with a clear
-error, keeping the parameter for those who pass `BTREE` explicitly. The docs (entities page)
-already say the parameter is ignored.
-
-**`PpaConnectionPool::showDbConfigs()` docblock** says it serves "diagnostics / health checks";
-the kernel's `/actuator/health` does not use it (it scans and builds fresh config instances).
-The docblock should say diagnostics only.
 
 ## [1.3.0] — 2026-11-21
 
@@ -567,7 +555,8 @@ signatures. Console commands and applications calling those need no edit.
 **The connection pool mechanics** moved to `flytachi/winter-cpool`, where they are shared
 with `flytachi/winter-redis`.
 
-[Unreleased]: https://github.com/flytachi/winter-ppa/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/flytachi/winter-ppa/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/flytachi/winter-ppa/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/flytachi/winter-ppa/compare/v1.3.0...v2.0.0
 [1.3.0]: https://github.com/flytachi/winter-ppa/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/flytachi/winter-ppa/releases/tag/v1.2.1

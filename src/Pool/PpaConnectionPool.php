@@ -187,7 +187,8 @@ final class PpaConnectionPool
     }
 
     /**
-     * Returns all currently registered config instances (diagnostics / health checks).
+     * Returns all currently registered config instances (diagnostics). The kernel's health
+     * check does not use it: it builds config instances of its own.
      *
      * @return DbConfigInterface[]
      */
