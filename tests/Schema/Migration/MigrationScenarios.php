@@ -43,6 +43,8 @@ abstract class MigrationScenarios extends TestCase
     protected SchemaDirectory $history;
     /** @var list<array{string, string}> */
     protected array $log = [];
+    /** The entities of the last snapshot. */
+    protected array $entities = [];
 
     /** The database's config — or markTestSkipped() when there is no such server. */
     abstract protected function config(): DbConfigInterface;
@@ -248,7 +250,7 @@ abstract class MigrationScenarios extends TestCase
         $this->v2();
 
         // What `db migrate --dry` shows: V001 is there already — read, nothing written.
-        self::assertSame(['matched' => 1, 'differences' => []], $this->migrator()->baselineMatch());
+        self::assertSame(['matched' => 1, 'differences' => [], 'warnings' => []], $this->migrator()->baselineMatch());
         self::assertSame([], $this->rows());
 
         $done = $this->migrator()->migrate();
@@ -256,6 +258,78 @@ abstract class MigrationScenarios extends TestCase
         self::assertSame(['baseline', 'applied'], array_column($done, 'action'));
         self::assertSame(['from before'], $this->col('SELECT comment FROM orders'));
         self::assertSame([], $this->differences());
+    }
+
+    public function test_a_version_of_code_only_after_the_baseline_is_applied_its_code_run(): void
+    {
+        $this->v1();
+        $this->madeBefore();
+        $this->db->exec("INSERT INTO orders (customer, note, total) VALUES ('Ann', 'from before', 5)");
+        // A version of code only: the tables match it as well as V001.
+        $this->code($this->codeOnly('mark'), after: '$db->exec("UPDATE orders SET note = \'marked\'");');
+
+        // What `--dry` shows: V001 baseline, V002 to apply.
+        self::assertSame(['matched' => 1, 'differences' => [], 'warnings' => []], $this->migrator()->baselineMatch());
+
+        $done = $this->migrator()->migrate();
+
+        self::assertSame(['V001' => 'baseline', 'V002' => 'applied'], array_column($done, 'action', 'version'));
+        self::assertSame(['marked'], $this->col('SELECT note FROM orders'), 'its after() ran');
+        self::assertSame([], $this->warnings());
+    }
+
+    public function test_versions_of_code_only_after_the_baseline_run_in_their_order(): void
+    {
+        $this->v1();
+        $this->madeBefore();
+        $this->db->exec("INSERT INTO orders (customer, note, total) VALUES ('Ann', 'x', 5)");
+        $this->code($this->codeOnly('times_ten'), after: '$db->exec("UPDATE orders SET total = total * 10");');
+        $this->code($this->codeOnly('plus_one'), after: '$db->exec("UPDATE orders SET total = total + 1");');
+
+        $done = $this->migrator()->migrate();
+
+        self::assertSame(['baseline', 'applied', 'applied'], array_column($done, 'action'));
+        self::assertSame(51, (int) $this->col('SELECT total FROM orders')[0], '5 × 10 + 1: V002, then V003');
+    }
+
+    public function test_a_version_with_code_the_tables_already_have_is_baseline_and_said(): void
+    {
+        $this->v1();
+        $this->v2();
+        $this->madeBefore();
+        $this->db->exec("INSERT INTO orders (customer, comment, total) VALUES ('Ann', 'big', 500)");
+        $warning = 'V002_v2 is recorded as baseline without running its code (before() / after()): the tables '
+            . 'were there already, what the code does to the rows may not be — check it.';
+
+        // `--dry` and `status` say it before the run.
+        self::assertSame(['matched' => 2, 'differences' => [], 'warnings' => [$warning]], $this->migrator()->baselineMatch());
+
+        $done = $this->migrator()->migrate();
+
+        self::assertSame(['baseline', 'baseline'], array_column($done, 'action'));
+        self::assertSame(['new'], $this->col('SELECT status FROM orders'), 'its after() did not run: it sets done');
+        self::assertSame(["MainDbConfig: {$warning}"], $this->warnings());
+    }
+
+    public function test_a_version_of_code_only_inside_the_baseline_is_recorded_and_said(): void
+    {
+        $this->v1();
+        $this->code($this->codeOnly('mark'), after: '$db->exec("UPDATE orders SET note = \'marked\'");');
+        // The schema moves on after it: its code was written for the one before.
+        $this->snapshot(['customers' => F\CustomerV2::class, 'orders' => F\OrderV1::class], 'unique_email');
+        $this->madeBefore();
+        $this->db->exec("INSERT INTO orders (customer, note, total) VALUES ('Ann', 'from before', 5)");
+
+        $match = $this->migrator()->baselineMatch();
+        self::assertSame(3, $match['matched']);
+        self::assertCount(1, $match['warnings']);
+        self::assertStringStartsWith('V002_mark is recorded as baseline without running its code', $match['warnings'][0]);
+
+        $done = $this->migrator()->migrate();
+
+        self::assertSame(['baseline', 'baseline', 'baseline'], array_column($done, 'action'));
+        self::assertSame(['from before'], $this->col('SELECT note FROM orders'), 'not run on a schema it was not written for');
+        self::assertCount(1, $this->warnings());
     }
 
     public function test_tables_of_no_version_are_refused_a_baseline_and_said_why(): void
@@ -571,11 +645,35 @@ abstract class MigrationScenarios extends TestCase
 
     protected function snapshot(array $map, string $name, bool $custom = false): SchemaVersionFile
     {
+        $this->entities = $map;
         $diff = SchemaSnapshot::diff($this->history, F\SchemaFixtures::tables($this->driver, $map, $this->tableSchema()), $this->driver, custom: $custom);
         self::assertSame([], $diff->errors, "snapshot {$name}");
         SchemaSnapshot::write($this->history, $diff, $this->driver, $name, $custom);
         $versions = $this->history->versions();
         return end($versions);
+    }
+
+    /** What `call db migrate` of 4.x made: the tables of the versions so far, no history. */
+    protected function madeBefore(): void
+    {
+        foreach (SchemaSql::create(SchemaModel::fold($this->history->versions()), $this->driver) as $sql) {
+            $this->db->exec($sql);
+        }
+    }
+
+    /** A version of code only — `call db snapshot custom <name>` with the entities as they are. */
+    protected function codeOnly(string $name): SchemaVersionFile
+    {
+        return $this->snapshot($this->entities, $name, custom: true);
+    }
+
+    /** @return list<string> The warnings the migrator logged. */
+    protected function warnings(): array
+    {
+        return array_values(array_map(
+            fn(array $l) => $l[1],
+            array_filter($this->log, fn(array $l) => $l[0] === 'warning'),
+        ));
     }
 
     /** Writes the version's code: a class of its own name — classes cannot be declared twice. */

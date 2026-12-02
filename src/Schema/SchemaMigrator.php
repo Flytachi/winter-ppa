@@ -16,6 +16,10 @@ use Psr\Log\NullLogger;
  *   (there are no rows to change).
  * - **A database made before there was a history** — its tables, no history: the latest
  *   version it matches is recorded `baseline`, with the ones before it; the rest are applied.
+ *   The tables prove the schema, not what version code did to the rows: a version of code
+ *   only at the end of the match (it changes no table, so the tables match it as well as the
+ *   one before it) is applied, its code run; a version with code inside the baseline is
+ *   recorded without running it, and said ({@see baselineMatch()} `warnings`).
  * - **Otherwise** the versions it does not have are applied in order, each in a transaction
  *   of its own: before() → the steps → after() → the database checked against the version's
  *   model → its row in the history. A step already in the database is not run again.
@@ -193,10 +197,17 @@ final class SchemaMigrator
      * latest version it matches, which `migrate` records as baseline with every one before
      * it. Reads the database, writes nothing: what `--dry` shows is what a run does.
      *
+     * A version of code only changes no table: the tables match it as well as the version
+     * before it, and nothing says whether its code ran. Such versions at the end of the match
+     * are left out of it — applied, their code run, as on a database with a history. A
+     * version with code inside the match cannot be: the schema moved on after it, and its
+     * code was written for the one before — it is recorded, and said in `warnings`.
+     *
      * @param list<SchemaVersionFile>|null $versions The versions of the directory when null.
-     * @return array{matched: int, differences: list<string>} `matched`: how many versions,
-     *     from the first, the database already is; 0 — none, `differences` (against the last
-     *     version) say why.
+     * @return array{matched: int, differences: list<string>, warnings: list<string>} `matched`:
+     *     how many versions, from the first, the database already is; 0 — none, `differences`
+     *     (against the last version) say why. `warnings`: the versions with code the baseline
+     *     records without running it.
      */
     public function baselineMatch(?array $versions = null): array
     {
@@ -205,13 +216,37 @@ final class SchemaMigrator
         for ($i = count($versions) - 1; $i >= 0; $i--) {
             $cmp = $this->inspector->compare(SchemaModel::fold(array_slice($versions, 0, $i + 1)));
             if ($cmp['differences'] === []) {
-                return ['matched' => $i + 1, 'differences' => []];
+                $matched = $i + 1;
+                while ($matched > 1 && $versions[$matched - 1]->hasCode() && $versions[$matched - 1]->changes === []) {
+                    $matched--;
+                }
+                return [
+                    'matched' => $matched,
+                    'differences' => [],
+                    'warnings' => self::unrunCode(array_slice($versions, 0, $matched)),
+                ];
             }
             if ($i === count($versions) - 1) {
                 $differences = $cmp['differences'];
             }
         }
-        return ['matched' => 0, 'differences' => $differences];
+        return ['matched' => 0, 'differences' => $differences, 'warnings' => []];
+    }
+
+    /**
+     * @param list<SchemaVersionFile> $baseline
+     * @return list<string>
+     */
+    private static function unrunCode(array $baseline): array
+    {
+        $warnings = [];
+        foreach ($baseline as $v) {
+            if ($v->hasCode()) {
+                $warnings[] = "{$v->label()} is recorded as baseline without running its code (before() / after()): "
+                    . 'the tables were there already, what the code does to the rows may not be — check it.';
+            }
+        }
+        return $warnings;
     }
 
     /**
@@ -236,6 +271,9 @@ final class SchemaMigrator
             "{$this->label}: a database without history matches {$versions[$match['matched'] - 1]->version} — "
             . count($marked) . ' version(s) recorded as baseline'
         );
+        foreach ($match['warnings'] as $w) {
+            $this->logger->warning("{$this->label}: {$w}");
+        }
         return self::actions($marked, 'baseline');
     }
 

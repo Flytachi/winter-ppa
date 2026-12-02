@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A version of code only was recorded as baseline without running its code.** A database
+  with the history's tables and no history (made by 4.x, restored from a dump without the
+  history) is recorded `baseline` up to the latest version it matches. A version of code only
+  (`call db snapshot custom <name>` with no entity change) changes no table, so the tables
+  matched it as well as the version before it: it was recorded, its `after()` never run — the
+  index it makes not there, the rows it moves not moved, and nothing said. Such versions at the
+  end of the match are now applied, their code run, as on a database with a history. Histories
+  already recorded are not touched.
+
+### Added
+
+- **A version with code the baseline records without running it is said** — a version with an
+  entity change and code (`"by": "code"`: a column filled, a type narrowed) the tables already
+  have, or a version of code only the schema moved on after: the tables prove the schema, not
+  what the code did to the rows. `SchemaMigrator::baselineMatch()` returns them in `warnings`;
+  `migrate` logs each as a warning.
+
 ## [2.0.1] — 2026-11-30
 
 ### Fixed
