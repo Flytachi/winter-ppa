@@ -18,7 +18,8 @@ use PDO;
  * only: the files stay what versions are applied from.
  *
  * States: `applied` — run; `created` — part of a fresh database made from the model at once;
- * `baseline` — found in a database made before there was a history; `running` / `failed` —
+ * `baseline` — found in a database made before there was a history; `checkpoint` — a reinit
+ * taken by a database that applied every version it replaces; `running` / `failed` —
  * a version that started and did not end (MySQL, MariaDB: their schema changes are not
  * rolled back), run again from its start next time.
  *

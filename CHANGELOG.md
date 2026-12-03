@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.3] — 2026-12-04
+
+### Added
+
+- **A reinit: the versions of a history become one** — `SchemaSnapshot::reinit()` plans it,
+  `writeReinit()` writes it (`call db snapshot reinit` in the kernel). `V<n+1>_reinit` holds
+  the whole schema, as `init` does, and lists the versions it stands for with their checksums
+  (`"replaces"`; a reinit before it lends its own list); the versions and their code go. It is
+  built from the history, not the entities, and checked: folded, it must give the history's
+  schema back, or nothing is written. Where a database is:
+  - **applied every version it lists**, from its own first to the last, with those files: the
+    reinit is recorded `checkpoint` — a new state — once the database is checked against its
+    schema; nothing runs, no row moves;
+  - **empty**, or **tables without a history**: created from it, or matched against it, as
+    from any version;
+  - **behind it** (a version it lists not applied here), one that applied a listed version
+    with other files, one where a listed version failed: refused before anything runs, by
+    `migrate`, `migrate --dry` and `status` alike — the versions it lacks are gone; it is
+    brought to the last one with a release before the reinit first.
+
+  The rows of the replaced versions stay in the history. A folder where a reinit is not the
+  first version, or whose `replaces` does not add up, is refused when it is read.
+  `SchemaMigrator::status()` says which reinit a run would take as a checkpoint
+  (`checkpoint`).
+
+## [2.0.2] — 2026-12-02
+
 ### Fixed
 
 - **A version of code only was recorded as baseline without running its code.** A database
@@ -574,7 +601,9 @@ signatures. Console commands and applications calling those need no edit.
 **The connection pool mechanics** moved to `flytachi/winter-cpool`, where they are shared
 with `flytachi/winter-redis`.
 
-[Unreleased]: https://github.com/flytachi/winter-ppa/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/flytachi/winter-ppa/compare/v2.0.3...HEAD
+[2.0.3]: https://github.com/flytachi/winter-ppa/compare/v2.0.2...v2.0.3
+[2.0.2]: https://github.com/flytachi/winter-ppa/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/flytachi/winter-ppa/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/flytachi/winter-ppa/compare/v1.3.0...v2.0.0
 [1.3.0]: https://github.com/flytachi/winter-ppa/compare/v1.2.1...v1.3.0

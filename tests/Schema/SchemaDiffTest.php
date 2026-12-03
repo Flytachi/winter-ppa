@@ -371,4 +371,94 @@ final class SchemaDiffTest extends TestCase
         self::assertSame([], $diff->errors);
         SchemaSnapshot::write($this->history, $diff, $driver);
     }
+
+    /**
+     * A reinit folds to what its history folds to — every kind of change on the way: a column
+     * kept out of the entity (detached), one dropped, one renamed, a table renamed, one dropped,
+     * an extension dropped, indexes and keys — and lists what it replaces, a reinit before it
+     * lending its own list.
+     */
+    public function test_a_reinit_folds_to_what_its_history_folds_to(): void
+    {
+        $col = fn(string $name, string $type = 'INTEGER', bool $null = true) => ['name' => $name, 'type' => $type, 'nullable' => $null, 'default' => null];
+        $this->history->write('V001', 'init', 'pgsql', [
+            ['op' => 'createSchema', 'name' => 'shop'],
+            ['op' => 'createExtension', 'name' => 'pg_trgm', 'sql' => 'CREATE EXTENSION IF NOT EXISTS pg_trgm'],
+            ['op' => 'createExtension', 'name' => 'citext', 'sql' => 'CREATE EXTENSION IF NOT EXISTS citext'],
+            ['op' => 'createTable', 'table' => 'shop.customers', 'columns' => [$col('id', 'BIGINT', false), $col('name', 'VARCHAR(80)')], 'primaryKey' => ['id']],
+            ['op' => 'createTable', 'table' => 'shop.orders', 'columns' => [$col('id', 'BIGINT', false), $col('customer_id', 'BIGINT'), $col('note', 'TEXT'), $col('legacy')], 'primaryKey' => ['id']],
+            ['op' => 'createTable', 'table' => 'shop.tmp', 'columns' => [$col('id')], 'primaryKey' => ['id']],
+            ['op' => 'addIndex', 'table' => 'shop.orders', 'name' => 'orders_note_idx', 'sql' => 'CREATE INDEX orders_note_idx ON shop.orders (note)'],
+            ['op' => 'addConstraint', 'table' => 'shop.orders', 'name' => 'fk_orders_customer_id', 'kind' => 'foreign', 'sql' => 'ALTER TABLE shop.orders ADD CONSTRAINT fk_orders_customer_id FOREIGN KEY (customer_id) REFERENCES shop.customers(id)'],
+        ]);
+        $this->history->write('V002', 'more', 'pgsql', [
+            ['op' => 'renameTable', 'from' => 'shop.customers', 'to' => 'shop.clients', 'indexes' => [], 'constraints' => []],
+            ['op' => 'renameColumn', 'table' => 'shop.orders', 'from' => 'note', 'to' => 'comment'],
+            ['op' => 'addColumn', 'table' => 'shop.orders', 'column' => $col('total', 'NUMERIC(10, 2)', false) + ['default' => '0']],
+            ['op' => 'alterColumn', 'table' => 'shop.clients', 'column' => 'name', 'from' => $col('name', 'VARCHAR(80)'), 'to' => $col('name', 'VARCHAR(120)', false)],
+            ['op' => 'detachColumn', 'table' => 'shop.orders', 'column' => 'legacy'],
+            ['op' => 'dropTable', 'table' => 'shop.tmp'],
+            ['op' => 'addConstraint', 'table' => 'shop.orders', 'name' => 'chk_total', 'kind' => 'check', 'sql' => 'ALTER TABLE shop.orders ADD CONSTRAINT chk_total CHECK (total >= 0)'],
+            ['op' => 'dropExtension', 'name' => 'citext'],
+        ]);
+        $versions = $this->history->versions('pgsql');
+        $model = SchemaModel::fold($versions);
+        $objects = SchemaModel::objects($versions);
+        $checksums = array_map(fn($v) => $v->checksum, $versions);
+
+        $plan = SchemaSnapshot::reinit($this->history, 'pgsql');
+        $written = SchemaSnapshot::writeReinit($this->history, $plan, 'pgsql');
+
+        $reinit = $this->history->versions('pgsql');
+        self::assertCount(1, $reinit);
+        self::assertSame('V003_reinit', $reinit[0]->label());
+        self::assertTrue($reinit[0]->isReinit());
+        self::assertSame($model, SchemaModel::fold($reinit));
+        self::assertSame($objects, SchemaModel::objects($reinit));
+        self::assertTrue($model['shop.orders']['columns']['legacy']['detached'], 'the kept column stays kept');
+        self::assertSame(
+            [['version' => 'V001', 'name' => 'init', 'checksum' => $checksums[0]], ['version' => 'V002', 'name' => 'more', 'checksum' => $checksums[1]]],
+            $reinit[0]->replaces,
+        );
+        self::assertSame([$this->dir . '/V003_reinit.json'], $written['files']);
+        self::assertFalse(is_file($this->dir . '/V001_init.json'));
+
+        // The fresh statements of the reinit are those of the history.
+        self::assertSame(SchemaSql::create($model, 'pgsql', $objects), SchemaSql::create(SchemaModel::fold($reinit), 'pgsql', SchemaModel::objects($reinit)));
+
+        // A reinit after it: the chain.
+        $this->history->write('V004', 'later', 'pgsql', [['op' => 'addColumn', 'table' => 'shop.clients', 'column' => $col('email', 'VARCHAR(255)')]]);
+        SchemaSnapshot::writeReinit($this->history, SchemaSnapshot::reinit($this->history, 'pgsql', 'squashed'), 'pgsql');
+        $second = $this->history->versions('pgsql');
+        self::assertSame('V005_squashed', $second[0]->label());
+        self::assertSame(['V001', 'V002', 'V003', 'V004'], array_column($second[0]->replaces, 'version'));
+    }
+
+    /** A `replaces` that does not add up is refused when the folder is read. */
+    public function test_a_reinit_file_that_does_not_add_up_is_refused(): void
+    {
+        $sum = str_repeat('a', 64);
+        $cases = [
+            'not a list' => [['version' => 'V001']],
+            'empty' => [],
+            'no checksum' => [['version' => 'V001', 'name' => 'init']],
+            'out of order' => [['version' => 'V002', 'name' => 'b', 'checksum' => $sum], ['version' => 'V001', 'name' => 'a', 'checksum' => $sum]],
+            'itself' => [['version' => 'V003', 'name' => 'x', 'checksum' => $sum]],
+        ];
+        foreach ($cases as $case => $replaces) {
+            F\SchemaFixtures::rm($this->dir);
+            mkdir($this->dir);
+            $json = ['version' => 'V003', 'name' => 'reinit', 'driver' => 'pgsql', 'replaces' => $replaces, 'changes' => []];
+            if ($case === 'not a list') {
+                $json['replaces'] = ['a' => $replaces[0]];
+            }
+            file_put_contents($this->dir . '/V003_reinit.json', json_encode($json));
+            try {
+                $this->history->versions();
+                self::fail("{$case}: read");
+            } catch (SchemaException $e) {
+                self::assertStringStartsWith('V003_reinit.json', $e->getMessage(), $case);
+            }
+        }
+    }
 }

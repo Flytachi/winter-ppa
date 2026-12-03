@@ -44,10 +44,15 @@ says (`Step::$expect`); a second snapshot of the same state must record nothing.
 - **C** — an empty database up to V005 at once, the data, stage 3 up to a version picked at
   random, then the rest: a client that skipped updates, every run applying several versions
   with their code.
+- **D** — the history made one version: up to V005, the data, the rest in one run; then
+  `snapshot reinit` — the 23 versions become `V024_reinit`, their code gone — taken by the
+  database as a checkpoint (nothing run, no row lost); then an empty database created from it.
+  Run after the errors.
 
 After each version: the database matches the version's model, the step's checks hold, no
-row is lost. At the end **A, B and C have the same schema** — columns (in order, with types,
-NULL, defaults, identity), indexes (their definitions), constraints, extensions, schemas.
+row is lost. At the end **A, B, C and D have the same schema** — columns (in order, with
+types, NULL, defaults, identity), indexes (their definitions), constraints, extensions,
+schemas; D twice, after its checkpoint and created from the reinit.
 
 ## Where things are
 

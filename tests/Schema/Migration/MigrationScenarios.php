@@ -332,6 +332,231 @@ abstract class MigrationScenarios extends TestCase
         self::assertCount(1, $this->warnings());
     }
 
+    // ── Reinit ──────────────────────────────────────────────────────────────
+
+    public function test_a_reinit_is_a_checkpoint_where_every_version_it_replaces_was_applied(): void
+    {
+        $this->v1();
+        $this->migrator()->migrate();
+        $this->db->exec("INSERT INTO customers (name, email) VALUES ('Ann', 'ann@example.com')");
+        $this->db->exec("INSERT INTO orders (customer, note, total) VALUES ('Ann', 'kept', 500)");
+        $this->v2();
+        if ($this->supportsV3()) {
+            $this->v3();
+        }
+        $this->migrator()->migrate();
+        $upgraded = $this->schema();
+        $n = count($this->history->versions());
+
+        $plan = $this->reinit();
+
+        $reinit = SchemaVersionFile::versionOf($n + 1);
+        self::assertSame($reinit, $plan['version']);
+        self::assertSame([$reinit . '_reinit'], array_map(fn($v) => $v->label(), $this->history->versions()));
+        self::assertFalse(is_dir($this->dir . '/main/custom'), 'the code of the versions went with them');
+        self::assertSame(['V002_v2'], $plan['code']);
+        self::assertSame($reinit, $this->migrator()->status()['checkpoint']);
+        self::assertSame([], $this->migrator()->status()['problems']);
+
+        $done = $this->migrator()->migrate();
+
+        self::assertSame([['version' => $reinit, 'action' => 'checkpoint']], array_map(
+            fn($d) => ['version' => $d['version'], 'action' => $d['action']],
+            $done,
+        ));
+        self::assertSame('checkpoint', $this->rows()[$reinit]['state']);
+        self::assertCount($n + 1, $this->rows(), 'the rows of the versions it replaces stay');
+        self::assertSame(['kept'], $this->col('SELECT comment FROM orders'), 'nothing ran');
+        self::assertSame($upgraded, $this->schema());
+        self::assertNull($this->migrator()->status()['checkpoint']);
+        self::assertSame([], $this->migrator()->migrate(), 'up to date');
+
+        // A version after it is applied as any.
+        $next = $this->codeOnlyAfter('after_reinit');
+        $this->code($next, after: '$db->exec("UPDATE orders SET status = \'late\'");');
+        self::assertSame(['applied'], array_column($this->migrator()->migrate(), 'action'));
+        self::assertSame(['late'], $this->col('SELECT status FROM orders'));
+    }
+
+    public function test_a_reinit_gives_a_fresh_database_the_schema_the_versions_gave(): void
+    {
+        $this->v1();
+        $this->v2();
+        if ($this->supportsV3()) {
+            $this->v3();
+        }
+        $this->migrator()->migrate();
+        $byVersions = $this->schema();
+        $objects = SchemaModel::objects($this->history->versions());
+
+        $this->reinit();
+        $this->reset();
+        $done = $this->migrator()->migrate();
+
+        self::assertSame(['created'], array_column($done, 'action'));
+        self::assertSame($byVersions, $this->schema());
+        self::assertSame($objects, SchemaModel::objects($this->history->versions()));
+        self::assertSame([], $this->differences());
+    }
+
+    public function test_a_reinit_of_a_renamed_table_and_of_every_portable_index_is_the_same_schema(): void
+    {
+        $prefix = $this->tableSchema() !== null ? $this->tableSchema() . '.' : '';
+        $this->snapshot(['customers' => F\CustomerV2::class, 'orders' => F\OrderV1::class, 'articles' => F\ArticleBare::class], 'v1');
+        $this->migrator()->migrate();
+        $this->snapshot(['clients' => F\ClientRenamed::class, 'orders' => F\OrderV1::class, 'articles' => F\ArticlePortable::class], 'clients');
+        $this->migrator()->migrate();
+        $inspector = fn() => new SchemaInspector($this->db, $this->driver);
+        $upgraded = [$inspector()->table($prefix . 'clients'), $inspector()->table($prefix . 'articles')];
+
+        $this->reinit();
+        self::assertSame(['checkpoint'], array_column($this->migrator()->migrate(), 'action'));
+        $this->reset();
+        $this->migrator()->migrate();
+
+        self::assertEquals($upgraded, [$inspector()->table($prefix . 'clients'), $inspector()->table($prefix . 'articles')]);
+        self::assertSame([], $this->differences());
+    }
+
+    public function test_a_database_behind_a_reinit_is_refused_and_told_how_to_catch_up(): void
+    {
+        $this->v1();
+        $this->migrator()->migrate();
+        $this->v2();                    // not applied here
+        $this->reinit();
+        $before = $this->rows();
+
+        $st = $this->migrator()->status();
+        self::assertCount(1, $st['problems']);
+        self::assertSame(
+            'V003_reinit replaces the versions up to V002_v2, and this database is at V001_v1: V002_v2 is gone '
+            . 'with the reinit. Bring it to V002 with a release before the reinit first, then migrate with this one.',
+            $st['problems'][0],
+        );
+        try {
+            $this->migrator()->migrate();
+            self::fail('a database behind the reinit migrated');
+        } catch (SchemaException $e) {
+            self::assertStringContainsString('Bring it to V002 with a release before the reinit first', $e->getMessage());
+        }
+        self::assertSame($before, $this->rows(), 'nothing recorded');
+    }
+
+    public function test_a_database_that_went_another_way_cannot_take_a_reinit(): void
+    {
+        $this->v1();
+        $this->v2();
+        $this->migrator()->migrate();
+        $this->code($this->codeOnlyAfter('third'), after: '');
+        $this->migrator()->migrate();
+        $this->reinit();                                   // V004 replaces V001–V003
+        $table = $this->historyTable();
+        $zeros = str_repeat('0', 64);
+
+        // V002 applied here with other files: another branch.
+        $this->db->exec("UPDATE {$table} SET checksum = '{$zeros}' WHERE version = 'V002'");
+        $problems = $this->migrator()->status()['problems'];
+        self::assertCount(1, $problems);
+        self::assertStringStartsWith('V002_v2 was applied here with other files than V004_reinit replaces', $problems[0]);
+
+        // V002 failed here (MySQL: a version that did not end).
+        $this->db->exec("UPDATE {$table} SET state = 'failed' WHERE version = 'V002'");
+        self::assertSame(
+            ['V002_v2 failed here, and V004_reinit replaces it: finish it with a release before the reinit, then migrate with this one.'],
+            $this->migrator()->status()['problems'],
+        );
+
+        // V002 never applied here, though the database is past it.
+        $this->db->exec("DELETE FROM {$table} WHERE version = 'V002'");
+        self::assertSame(
+            ['V004_reinit replaces V002_v2, which this database never applied — it went another way. It cannot take the reinit.'],
+            $this->migrator()->status()['problems'],
+        );
+        $this->expectException(SchemaException::class);
+        $this->migrator()->migrate();
+    }
+
+    public function test_a_database_changed_by_hand_is_not_taken_as_a_checkpoint(): void
+    {
+        $prefix = $this->tableSchema() !== null ? $this->tableSchema() . '.' : '';
+        $this->v1();
+        $this->v2();
+        $this->migrator()->migrate();
+        $this->reinit();
+        $this->db->exec("ALTER TABLE {$prefix}customers ADD COLUMN extra INT");
+        $before = $this->rows();
+
+        try {
+            $this->migrator()->migrate();
+            self::fail('a database changed by hand was taken as a checkpoint');
+        } catch (SchemaException $e) {
+            self::assertStringContainsString('V003_reinit: the database applied every version it replaces, but differs from its schema', $e->getMessage());
+            self::assertStringContainsString('customers.extra is there, the model has no such column', $e->getMessage());
+        }
+        self::assertSame($before, $this->rows(), 'nothing recorded');
+    }
+
+    public function test_a_database_without_a_history_matches_a_reinit_as_any_version(): void
+    {
+        $this->v1();
+        $this->v2();
+        $this->reinit();
+        $this->madeBefore();
+
+        self::assertSame(['baseline'], array_column($this->migrator()->migrate(), 'action'));
+        self::assertSame([], $this->differences());
+    }
+
+    public function test_a_reinit_after_a_reinit_lists_the_whole_chain(): void
+    {
+        $this->v1();
+        $this->v2();
+        $this->migrator()->migrate();
+        $first = $this->reinit();                          // V003
+        $this->migrator()->migrate();                      // checkpoint
+        $this->code($this->codeOnlyAfter('between'), after: '');
+        $this->migrator()->migrate();                      // V004 applied
+
+        $second = $this->reinit();                         // V005
+
+        self::assertSame(['V001', 'V002', 'V003', 'V004'], array_column($second['replaces'], 'version'));
+        self::assertSame(array_column($first['replaces'], 'checksum'), array_column(array_slice($second['replaces'], 0, 2), 'checksum'));
+        self::assertSame(['checkpoint'], array_column($this->migrator()->migrate(), 'action'));
+
+        // A database created from the first reinit: its history starts at V003 — enough.
+        $this->reset();
+        $this->history = new SchemaDirectory($this->dir . '/second');
+        $this->v1();
+        $this->v2();
+        $this->reinit();
+        $this->migrator()->migrate();                      // V003 created
+        $this->code($this->codeOnlyAfter('between'), after: '');
+        $this->migrator()->migrate();
+        $this->reinit();
+        self::assertSame([], $this->migrator()->status()['problems']);
+        self::assertSame(['checkpoint'], array_column($this->migrator()->migrate(), 'action'));
+    }
+
+    public function test_what_a_reinit_refuses_and_a_folder_it_does_not_add_up_with(): void
+    {
+        $this->v1();
+        try {
+            SchemaSnapshot::reinit($this->history, $this->driver);
+            self::fail('one version reinit');
+        } catch (SchemaException $e) {
+            self::assertSame('V001_v1 is the only version: nothing to reinit.', $e->getMessage());
+        }
+        $this->v2();
+        $v1 = (string) file_get_contents($this->dir . '/main/V001_v1.json');
+        $this->reinit();
+
+        // An old version back beside the reinit: refused when the folder is read.
+        file_put_contents($this->dir . '/main/V001_v1.json', $v1);
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('V003_reinit replaces the versions before it, but V001_v1 is still in the folder');
+        $this->history->versions();
+    }
+
     public function test_tables_of_no_version_are_refused_a_baseline_and_said_why(): void
     {
         $this->v1();
@@ -665,6 +890,31 @@ abstract class MigrationScenarios extends TestCase
     protected function codeOnly(string $name): SchemaVersionFile
     {
         return $this->snapshot($this->entities, $name, custom: true);
+    }
+
+    /** `call db snapshot reinit`: the plan, written. */
+    protected function reinit(): array
+    {
+        $plan = SchemaSnapshot::reinit($this->history, $this->driver);
+        SchemaSnapshot::writeReinit($this->history, $plan, $this->driver);
+        return $plan;
+    }
+
+    protected function historyTable(): string
+    {
+        return new SchemaHistory($this->db, $this->driver, self::OWNER, $this->config->getSchema())->name();
+    }
+
+    /**
+     * A version of code only, written as `snapshot custom` writes it — without the entities: the
+     * fixtures keep a #[RenamedFrom] that a reinit's history no longer has (`snapshot clean`).
+     */
+    protected function codeOnlyAfter(string $name): SchemaVersionFile
+    {
+        $version = $this->history->nextVersion();
+        $this->history->write($version, $name, $this->driver, [], SchemaSnapshot::skeleton($version, $name, []));
+        $versions = $this->history->versions();
+        return end($versions);
     }
 
     /** @return list<string> The warnings the migrator logged. */

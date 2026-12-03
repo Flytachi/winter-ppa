@@ -54,6 +54,14 @@ final readonly class SchemaDirectory
             fn(SchemaVersionFile $a, SchemaVersionFile $b)
                 => SchemaVersionFile::number($a->version) <=> SchemaVersionFile::number($b->version),
         );
+        foreach (array_slice($versions, 1) as $v) {
+            if ($v->isReinit()) {
+                throw new SchemaException(
+                    "{$v->label()} replaces the versions before it, but {$versions[0]->label()} is still in the "
+                    . 'folder: a reinit is the first version — remove the ones it replaces.'
+                );
+            }
+        }
         $code = SchemaVersionFile::CODE_DIR;
         foreach (glob($this->path . '/*.php') ?: [] as $php) {
             throw new SchemaException(
@@ -81,10 +89,17 @@ final readonly class SchemaDirectory
      * Writes a version: its JSON, and the skeleton of its code when it has code.
      *
      * @param list<array> $changes
+     * @param list<array{version: string, name: string, checksum: string}> $replaces A reinit's.
      * @return list<string> The files written.
      */
-    public function write(string $version, string $name, string $driver, array $changes, ?string $code = null): array
-    {
+    public function write(
+        string $version,
+        string $name,
+        string $driver,
+        array $changes,
+        ?string $code = null,
+        array $replaces = [],
+    ): array {
         if (!preg_match(SchemaVersionFile::NAME_PATTERN, $name)) {
             throw new SchemaException("'{$name}' cannot name a version: lower-case letters, digits and _ only.");
         }
@@ -94,6 +109,9 @@ final readonly class SchemaDirectory
         $data = ['version' => $version, 'name' => $name, 'driver' => $driver];
         if ($code !== null) {
             $data['code'] = true;
+        }
+        if ($replaces !== []) {
+            $data['replaces'] = $replaces;
         }
         $data['changes'] = $changes;
         $base = "{$this->path}/{$version}_{$name}";

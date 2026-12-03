@@ -27,8 +27,11 @@ use Psr\Log\NullLogger;
  *   stage 3 up to a version picked at random (5–9th of it, E2E_STOP to pick it), then the
  *   rest — each run applying several versions, code and all.
  * - Errors — what must be refused, by `snapshot` and by `migrate`.
+ * - D — the history made one version: C's way to the last version, data and all, then
+ *   `snapshot reinit` — the database takes it as a checkpoint; then an empty one is created
+ *   from it.
  *
- * A, B and C must end with the same schema, column for column.
+ * A, B, C and D must end with the same schema, column for column.
  */
 final class Runner
 {
@@ -69,6 +72,7 @@ final class Runner
             }
             if ($a !== null) {
                 $this->variant('Errors — what must be refused', fn() => $this->errors());
+                $this->variant('D — the history made one version (reinit)', fn() => $this->variantD($a));
             }
         } finally {
             self::rm($this->tmp);
@@ -159,6 +163,59 @@ final class Runner
             }
         }
         return $this->driver->dump($this->db);
+    }
+
+    private function variantD(array $a): array
+    {
+        $this->driver->reset($this->db);
+        $full = count($this->steps);
+        $dir = $this->copy(Scenario::STAGE_1, 'd');
+        $this->check(sprintf('V001–V%03d in one run', Scenario::STAGE_1), function () use ($dir): string {
+            $this->migrator($dir)->migrate();
+            $this->matchesModel($dir);
+            return 'created';
+        });
+        $this->check('data', function (): string {
+            $this->driver->fill($this->db);
+            return 'on V' . sprintf('%03d', Scenario::STAGE_1);
+        });
+        $dir = $this->copy($full, 'd');
+        $this->check(sprintf('V%03d–V%03d in one run', Scenario::STAGE_1 + 1, $full), function () use ($dir, $full): string {
+            $done = $this->migrator($dir)->migrate();
+            expect(count($done) === $full - Scenario::STAGE_1, count($done) . ' versions in this run');
+            $this->counts($full);
+            return 'applied';
+        });
+        $this->check("reinit: {$full} versions become one", function () use ($dir, $full): string {
+            $model = SchemaModel::fold($dir->versions($this->driver->name()));
+            $plan = SchemaSnapshot::reinit($dir, $this->driver->name());
+            SchemaSnapshot::writeReinit($dir, $plan, $this->driver->name());
+            $versions = $dir->versions($this->driver->name());
+            expect(count($versions) === 1 && $versions[0]->isReinit(), 'one version, a reinit');
+            expect(count($versions[0]->replaces) === $full, count($versions[0]->replaces) . " listed, not {$full}");
+            expect(SchemaModel::fold($versions) === $model, 'its model is not the history\'s');
+            expect(!is_dir($dir->path . '/custom'), 'the code of the versions is still there');
+            return $versions[0]->label() . ', ' . count($plan['code']) . ' with code gone';
+        });
+        $this->check('a checkpoint where every version was applied', function () use ($dir, $full): string {
+            $done = $this->migrator($dir)->migrate();
+            expect(array_column($done, 'action') === ['checkpoint'], 'done: ' . json_encode($done));
+            $this->matchesModel($dir);
+            $this->counts($full);
+            ($this->steps[$full - 1]->check)?->__invoke($this->db, true);
+            expect($this->migrator($dir)->migrate() === [], 'a second run applies nothing');
+            return 'nothing run, the data kept';
+        });
+        $this->check('A = D, the checkpoint', fn() => self::same($a, $this->driver->dump($this->db)), stop: false);
+        $this->driver->reset($this->db);
+        $this->check('an empty database from the reinit', function () use ($dir): string {
+            $done = $this->migrator($dir)->migrate();
+            expect(array_column($done, 'action') === ['created'], 'done: ' . json_encode($done));
+            $this->matchesModel($dir);
+            return 'created';
+        });
+        $this->check('A = D, created from it', fn() => self::same($a, $this->driver->dump($this->db)), stop: false);
+        return [];
     }
 
     private function errors(): void

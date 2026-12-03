@@ -107,6 +107,91 @@ final class SchemaSnapshot
         return ['version' => $version, 'files' => $dir->write($version, $name, $driver, $diff->changes, $code)];
     }
 
+    /**
+     * What `call db snapshot reinit` would do: the versions of the folder become one, the next
+     * number — the whole schema in its changes, as `init` has it, and the versions it stands for
+     * listed with their checksums (a reinit before it lends its own list: the chain goes on). The
+     * entities are not read: the schema is the history's; the caller checks they match it.
+     *
+     * @return array{version: string, name: string, changes: list<array>,
+     *     replaces: list<array{version: string, name: string, checksum: string}>, remove: list<string>,
+     *     code: list<string>} `remove`: the files that go; `code`: the versions with code among them.
+     * @throws SchemaException Fewer than two versions, a name that cannot be one — or changes that
+     *     do not give the history's schema back (a bug: nothing is written).
+     */
+    public static function reinit(SchemaDirectory $dir, string $driver, ?string $name = null): array
+    {
+        $name ??= 'reinit';
+        if (!preg_match(SchemaVersionFile::NAME_PATTERN, $name)) {
+            throw new SchemaException("'{$name}' cannot name a version: lower-case letters, digits and _ only.");
+        }
+        $versions = $dir->versions($driver);
+        if (count($versions) < 2) {
+            throw new SchemaException(
+                $versions === []
+                    ? 'There are no versions: nothing to reinit.'
+                    : "{$versions[0]->label()} is the only version: nothing to reinit."
+            );
+        }
+        $model = SchemaModel::fold($versions);
+        $objects = SchemaModel::objects($versions);
+        $changes = SchemaModel::changesOf($model, $objects);
+        $again = [];
+        foreach ($changes as $c) {
+            $again = SchemaModel::apply($again, $c);
+        }
+        $version = new SchemaVersionFile('V000', $name, $driver, $changes, '', null, '', '');
+        if ($again !== $model || SchemaModel::objects([$version]) !== $objects) {
+            throw new SchemaException(
+                'The reinit would not give the schema of the history back — nothing written. Please report it.'
+            );
+        }
+        $replaces = [];
+        $remove = [];
+        $code = [];
+        foreach ($versions as $v) {
+            array_push($replaces, ...$v->replaces);
+            $replaces[] = ['version' => $v->version, 'name' => $v->name, 'checksum' => $v->checksum];
+            $remove[] = $v->jsonPath;
+            if ($v->phpPath !== null) {
+                $remove[] = $v->phpPath;
+                $code[] = $v->label();
+            }
+        }
+        return [
+            'version' => $dir->nextVersion(),
+            'name' => $name,
+            'changes' => $changes,
+            'replaces' => $replaces,
+            'remove' => $remove,
+            'code' => $code,
+        ];
+    }
+
+    /**
+     * Writes a reinit {@see reinit()} planned: its file first, then the versions it replaces go.
+     *
+     * @return array{version: string, files: list<string>, removed: list<string>}
+     */
+    public static function writeReinit(SchemaDirectory $dir, array $plan, string $driver): array
+    {
+        $files = $dir->write($plan['version'], $plan['name'], $driver, $plan['changes'], replaces: $plan['replaces']);
+        $removed = [];
+        foreach ($plan['remove'] as $file) {
+            if (is_file($file) && !unlink($file)) {
+                throw new SchemaException(
+                    "Cannot remove {$file}: remove it, and the other versions {$plan['version']} replaces, by hand."
+                );
+            }
+            $removed[] = $file;
+        }
+        $codeDir = $dir->path . '/' . SchemaVersionFile::CODE_DIR;
+        if (is_dir($codeDir) && (glob($codeDir . '/*') ?: []) === []) {
+            rmdir($codeDir);
+        }
+        return ['version' => $plan['version'], 'files' => $files, 'removed' => $removed];
+    }
+
     /** A name from the changes: `add_status`, `create_orders`, `rename_note`… — or `update`. */
     public static function defaultName(array $changes): string
     {

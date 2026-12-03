@@ -6,6 +6,7 @@ namespace Flytachi\Winter\Ppa\Tests\Schema\Migration;
 
 use Flytachi\Winter\Cdo\Config\Common\DbConfigInterface;
 use Flytachi\Winter\Ppa\Mapping\Structure\Extension;
+use Flytachi\Winter\Ppa\Schema\SchemaInspector;
 use Flytachi\Winter\Ppa\Schema\SchemaMigrator;
 use Flytachi\Winter\Ppa\Schema\SchemaSnapshot;
 use Flytachi\Winter\Ppa\Tests\Schema\Fixtures as F;
@@ -136,6 +137,59 @@ final class PgMigrationTest extends MigrationScenarios
                 "SELECT confrelid::regclass::text FROM pg_constraint WHERE conname = 'fk_orders_customer_id'",
             ));
             $this->assertRefused('INSERT INTO subscription.orders (customer_id) VALUES (42)', 'foreign key');
+        } finally {
+            $this->db->exec('DROP SCHEMA IF EXISTS subscription CASCADE');
+        }
+    }
+
+    /**
+     * A reinit of a history with a schema of its own and an extension: they are in its changes,
+     * a fresh database gets them from it, and an upgraded one takes it as a checkpoint.
+     */
+    public function test_a_reinit_keeps_the_schema_and_the_extension_of_its_history(): void
+    {
+        $this->record(['articles' => F\ArticleSearchBare::class], [], 'articles');
+        $this->migrator()->migrate();
+        $this->record(['articles' => F\ArticleSearch::class], [new Extension('pg_trgm')], 'search');
+        $this->migrator()->migrate();
+        $upgraded = new SchemaInspector($this->db, 'pgsql')->table('shop.articles');
+
+        $plan = SchemaSnapshot::reinit($this->history, 'pgsql');
+        SchemaSnapshot::writeReinit($this->history, $plan, 'pgsql');
+        self::assertSame(['createSchema', 'createExtension', 'createTable'], array_slice(array_column($plan['changes'], 'op'), 0, 3));
+        self::assertSame(['checkpoint'], array_column($this->migrator()->migrate(), 'action'));
+
+        $this->reset();
+        self::assertSame(['created'], array_column($this->migrator()->migrate(), 'action'));
+        self::assertEquals($upgraded, new SchemaInspector($this->db, 'pgsql')->table('shop.articles'));
+        self::assertSame(['pg_trgm'], $this->col("SELECT extname FROM pg_extension WHERE extname = 'pg_trgm'"));
+        self::assertSame([], $this->differences());
+    }
+
+    /** The config's own schema: the history and the tables in it, a reinit and its checkpoint. */
+    public function test_a_reinit_in_the_configs_schema(): void
+    {
+        $migrator = fn() => new SchemaMigrator($this->db, 'pgsql', $this->history, self::OWNER, 'subscription', label: 'MainDbConfig');
+        $record = function (array $map): void {
+            $diff = SchemaSnapshot::diff($this->history, F\SchemaFixtures::tables('pgsql', $map, 'subscription'), 'pgsql');
+            self::assertSame([], $diff->errors);
+            SchemaSnapshot::write($this->history, $diff, 'pgsql');
+        };
+        try {
+            $this->db->exec('DROP SCHEMA IF EXISTS subscription CASCADE');
+            $record(['customers' => F\CustomerV1::class, 'orders' => F\OrderV1::class]);
+            $migrator()->migrate();
+            $record(['customers' => F\CustomerV1::class, 'orders' => F\OrderV3::class]);
+            $migrator()->migrate();
+
+            SchemaSnapshot::writeReinit($this->history, SchemaSnapshot::reinit($this->history, 'pgsql'), 'pgsql');
+            self::assertSame(['checkpoint'], array_column($migrator()->migrate(), 'action'));
+
+            $this->db->exec('DROP SCHEMA subscription CASCADE');
+            self::assertSame(['created'], array_column($migrator()->migrate(), 'action'));
+            self::assertSame(['subscription.customers'], $this->col(
+                "SELECT confrelid::regclass::text FROM pg_constraint WHERE conname = 'fk_orders_customer_id'",
+            ));
         } finally {
             $this->db->exec('DROP SCHEMA IF EXISTS subscription CASCADE');
         }

@@ -328,6 +328,43 @@ final class SchemaModel
     }
 
     /**
+     * The changes that make a model from nothing — a reinit's: the schemas and extensions, the
+     * tables (a detached column kept, marked), their indexes and constraints. Folded, they give
+     * the model and the objects back as they are ({@see SchemaSnapshot::reinit()} checks it).
+     *
+     * @param array{schemas: list<string>, extensions: array<string, string>} $objects {@see objects()}
+     * @return list<array>
+     */
+    public static function changesOf(array $model, array $objects): array
+    {
+        $changes = [];
+        foreach ($objects['schemas'] as $schema) {
+            $changes[] = ['op' => 'createSchema', 'name' => $schema];
+        }
+        foreach ($objects['extensions'] as $name => $sql) {
+            $changes[] = ['op' => 'createExtension', 'name' => $name, 'sql' => $sql];
+        }
+        $after = [];
+        foreach ($model as $table => $t) {
+            $changes[] = [
+                'op' => 'createTable',
+                'table' => $table,
+                'columns' => array_values($t['columns']),
+                'primaryKey' => $t['primaryKey'],
+            ];
+            foreach ($t['indexes'] as $name => $sql) {
+                $after[] = ['op' => 'addIndex', 'table' => $table, 'name' => $name, 'sql' => $sql];
+            }
+            foreach ($t['constraints'] as $name => $c) {
+                $after[] = ['op' => 'addConstraint', 'table' => $table, 'name' => $name] + $c;
+            }
+        }
+        // The keys after every table: a foreign key's table is there before it.
+        usort($after, fn(array $a, array $b) => ($a['op'] === 'addConstraint') <=> ($b['op'] === 'addConstraint'));
+        return array_merge($changes, $after);
+    }
+
+    /**
      * What the versions created beside the tables: the schemas and the extensions.
      *
      * @param iterable<SchemaVersionFile> $versions

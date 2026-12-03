@@ -19,6 +19,17 @@ namespace Flytachi\Winter\Ppa\Schema;
  *
  * The checksum covers both files: a version changed after a database applied it is told
  * apart from the one it applied.
+ *
+ * A version made by `call db snapshot reinit` stands for the versions before it — they are
+ * gone from the folder — and lists them, with the checksum each had (`replaces`): the whole
+ * schema in its changes, as `init` has it; a database that applied every one of them takes it
+ * as a `checkpoint` ({@see SchemaMigrator}).
+ *
+ * ```json
+ * {"version": "V031", "name": "reinit", "driver": "pgsql",
+ *  "replaces": [{"version": "V001", "name": "init", "checksum": "…"}, …],
+ *  "changes": [{"op": "createTable", …}, …]}
+ * ```
  */
 final readonly class SchemaVersionFile
 {
@@ -29,6 +40,8 @@ final readonly class SchemaVersionFile
 
     /**
      * @param list<array> $changes
+     * @param list<array{version: string, name: string, checksum: string}> $replaces The versions a
+     *     reinit stands for, in order — none for any other version.
      */
     public function __construct(
         public string $version,
@@ -39,6 +52,7 @@ final readonly class SchemaVersionFile
         public ?string $phpPath,
         public string $checksum,
         public string $json,
+        public array $replaces = [],
     ) {
     }
 
@@ -79,6 +93,7 @@ final readonly class SchemaVersionFile
             );
         }
         $php = $hasPhp ? (string) file_get_contents($phpPath) : '';
+        $replaces = self::replacesOf($base, $data, $code);
 
         return new self(
             version: $data['version'],
@@ -89,7 +104,52 @@ final readonly class SchemaVersionFile
             phpPath: $hasPhp ? $phpPath : null,
             checksum: hash('sha256', $json . "\0" . $php),
             json: $json,
+            replaces: $replaces,
         );
+    }
+
+    /**
+     * @return list<array{version: string, name: string, checksum: string}>
+     * @throws SchemaException A `replaces` that is not a list of earlier versions in order.
+     */
+    private static function replacesOf(string $base, array $data, bool $code): array
+    {
+        if (!array_key_exists('replaces', $data)) {
+            return [];
+        }
+        $list = $data['replaces'];
+        if (!is_array($list) || $list === [] || !array_is_list($list)) {
+            throw new SchemaException("{$base}.json: 'replaces' is no list of versions.");
+        }
+        if ($code) {
+            throw new SchemaException("{$base}.json replaces versions and has code: a reinit has none.");
+        }
+        $replaces = [];
+        $last = 0;
+        foreach ($list as $r) {
+            $ok = is_array($r)
+                && is_string($r['version'] ?? null) && preg_match(self::VERSION_PATTERN, $r['version'])
+                && is_string($r['name'] ?? null)
+                && is_string($r['checksum'] ?? null) && preg_match('/^[0-9a-f]{64}$/', $r['checksum']);
+            if (!$ok) {
+                throw new SchemaException("{$base}.json: 'replaces' has an entry that is no version: "
+                    . json_encode($r) . '.');
+            }
+            $n = self::number($r['version']);
+            if ($n <= $last || $n >= self::number($data['version'])) {
+                throw new SchemaException("{$base}.json: 'replaces' lists {$r['version']} out of order — the "
+                    . "versions before {$data['version']}, each once, from the first.");
+            }
+            $last = $n;
+            $replaces[] = ['version' => $r['version'], 'name' => $r['name'], 'checksum' => $r['checksum']];
+        }
+        return $replaces;
+    }
+
+    /** A version `call db snapshot reinit` made: it stands for the ones it lists. */
+    public function isReinit(): bool
+    {
+        return $this->replaces !== [];
     }
 
     /** The number of a version: `V007` → 7. */

@@ -27,10 +27,19 @@ use Psr\Log\NullLogger;
  * On MySQL and MariaDB a schema change commits at once: a version that fails is recorded
  * `failed` and runs again from its start the next time, its done steps skipped.
  *
+ * - **A reinit** (`call db snapshot reinit`: the versions before it gone, listed in it with their
+ *   checksums) on a database with a history: taken as a `checkpoint` when the database applied
+ *   every version it lists, from its own first one to the last, with those files — and has the
+ *   schema of its model; nothing runs. A database behind it (a version it lists not applied
+ *   here) is refused: the versions it lacks are gone — it is brought to the last one with a
+ *   release before the reinit first. A fresh database is created from it, one without a
+ *   history matched against it, as from any version.
+ *
  * Refused before anything runs: a version applied here whose files changed since, a version
- * applied here whose files are gone, a version older than the last applied one that was
- * never applied (it arrived late — give it a newer version); on MySQL, a version with an
- * index the server would refuse midway ({@see SchemaCheck::mysqlKey()}) — MariaDB builds it.
+ * applied here whose files are gone (but those a reinit lists), a version older than the last
+ * applied one that was never applied (it arrived late — give it a newer version), a reinit the
+ * database cannot take; on MySQL, a version with an index the server would refuse midway
+ * ({@see SchemaCheck::mysqlKey()}) — MariaDB builds it.
  *
  * The whole run holds the schema lock ({@see SchemaHistory::lock()}).
  */
@@ -67,8 +76,9 @@ final class SchemaMigrator
      * What a run would do, without doing it or taking the lock.
      *
      * @return array{state: string, versions: list<SchemaVersionFile>, rows: array, pending: list<SchemaVersionFile>,
-     *     problems: list<string>} `state`: `fresh` (nothing there), `unversioned` (tables, no history),
-     *     `behind` (versions pending), `current`, `empty` (no versions).
+     *     problems: list<string>, checkpoint: ?string} `state`: `fresh` (nothing there), `unversioned` (tables,
+     *     no history), `behind` (versions pending), `current`, `empty` (no versions). `checkpoint`: the
+     *     reinit a run takes as one — not applied, nothing of it runs.
      */
     public function status(): array
     {
@@ -82,12 +92,16 @@ final class SchemaMigrator
         } else {
             $state = $this->pending($versions, $rows) === [] ? 'current' : 'behind';
         }
+        $reinit = $versions[0] ?? null;
         return [
             'state' => $state,
             'versions' => $versions,
             'rows' => $rows,
             'pending' => $rows === [] ? $versions : $this->pending($versions, $rows),
             'problems' => $problems,
+            'checkpoint' => $rows !== [] && $reinit?->isReinit() && !isset($rows[$reinit->version])
+                ? $reinit->version
+                : null,
         ];
     }
 
@@ -96,7 +110,7 @@ final class SchemaMigrator
      *     as it runs — the start of an application, which must not fail because another
      *     instance migrates for minutes (the lock dies with its holder's connection).
      * @return list<array{version: string, action: string, ms: int}> What was done: `created`,
-     *     `baseline` or `applied` per version.
+     *     `baseline`, `checkpoint` or `applied` per version.
      * @throws SchemaException The run was refused, or a version failed — its message names the
      *     version and why; versions before it stay applied.
      */
@@ -134,7 +148,8 @@ final class SchemaMigrator
                         . 'its done steps skipped and its code run again'
                     );
                 }
-                $done[] = $this->apply($v, $versions);
+                // A reinit pending here: the database has a history ({@see checkpoint()}).
+                $done[] = $v->isReinit() ? $this->checkpoint($v) : $this->apply($v, $versions);
             }
             if ($done === []) {
                 // Debug: a start with nothing to apply says nothing.
@@ -277,6 +292,41 @@ final class SchemaMigrator
         return self::actions($marked, 'baseline');
     }
 
+    /**
+     * A reinit on a database with a history: it applied every version the reinit lists
+     * ({@see problems()} says when it did not), so it has the reinit's schema — checked, and
+     * the reinit recorded `checkpoint`. Nothing runs.
+     *
+     * @return array{version: string, action: string, ms: int}
+     */
+    private function checkpoint(SchemaVersionFile $v): array
+    {
+        $t0 = hrtime(true);
+        $this->transaction(function () use ($v, $t0): void {
+            $this->inspector->forget();
+            $cmp = $this->inspector->compare(SchemaModel::fold([$v]));
+            foreach ($cmp['notices'] as $n) {
+                $this->logger->notice("{$this->label}: {$v->version}: {$n}");
+            }
+            if ($cmp['differences'] !== []) {
+                throw new SchemaException(
+                    "{$this->label}: {$v->label()}: the database applied every version it replaces, but differs "
+                    . 'from its schema — ' . implode('; ', $cmp['differences'])
+                    . '. Nothing was recorded: bring the database to its schema by hand, then migrate again.'
+                );
+            }
+            $this->history->record($v, 'checkpoint', self::ms($t0));
+        });
+        $ms = self::ms($t0);
+        $first = $v->replaces[0]['version'];
+        $last = $v->replaces[count($v->replaces) - 1]['version'];
+        $this->logger->info(
+            "{$this->label}: {$v->label()} — checkpoint: the database has every version it replaces "
+            . "({$first}–{$last}), nothing run"
+        );
+        return ['version' => $v->version, 'action' => 'checkpoint', 'ms' => $ms];
+    }
+
     /** @return array{version: string, action: string, ms: int} */
     private function apply(SchemaVersionFile $v, array $versions): array
     {
@@ -370,9 +420,19 @@ final class SchemaMigrator
         foreach ($versions as $v) {
             $byVersion[$v->version] = $v;
         }
+        $reinit = isset($versions[0]) && $versions[0]->isReinit() ? $versions[0] : null;
+        $replaced = $reinit === null ? [] : array_column($reinit->replaces, null, 'version');
         $lastApplied = null;
         foreach ($rows as $version => $r) {
             $v = $byVersion[$version] ?? null;
+            if ($v === null && isset($replaced[$version])) {
+                continue;               // gone with the reinit: checkpointProblems() reads them
+            }
+            if ($v === $reinit && $v !== null && $r['name'] !== $v->name) {
+                $problems[] = "{$version}_{$r['name']} is in the database's history, and {$v->label()} — a reinit "
+                    . 'of another history — has its number: it replaces none of this database\'s versions.';
+                continue;
+            }
             if ($v === null) {
                 $problems[] = "{$version}_{$r['name']} is in the database's history, but its files are gone from "
                     . 'the project — restore them.';
@@ -396,6 +456,69 @@ final class SchemaMigrator
                 }
             }
         }
+        if ($reinit !== null && $rows !== [] && !isset($rows[$reinit->version])) {
+            array_push($problems, ...$this->checkpointProblems($reinit, $rows));
+        }
+        return $problems;
+    }
+
+    /**
+     * Whether a database with a history can take the reinit as a checkpoint: of the versions it
+     * lists, every one from the first this database has to the last, applied here with the files
+     * the reinit lists. The versions it lacks are gone with the reinit — a database behind it is
+     * brought to its last version with a release before the reinit first.
+     *
+     * @return list<string>
+     */
+    private function checkpointProblems(SchemaVersionFile $reinit, array $rows): array
+    {
+        $listed = $reinit->replaces;
+        $at = null;
+        foreach ($listed as $i => $r) {
+            if (isset($rows[$r['version']])) {
+                $at ??= $i;
+            }
+        }
+        if ($at === null) {
+            return [];          // none of them here: problems() said what the history has instead
+        }
+        $problems = [];
+        $missing = [];
+        $have = null;
+        foreach (array_slice($listed, $at) as $r) {
+            $row = $rows[$r['version']] ?? null;
+            $label = "{$r['version']}_{$r['name']}";
+            if ($row === null) {
+                $missing[] = $label;
+                continue;
+            }
+            if (in_array($row['state'], ['failed', 'running'], true)) {
+                $problems[] = "{$label} " . ($row['state'] === 'failed' ? 'failed here' : 'was stopped midway here')
+                    . ", and {$reinit->label()} replaces it: finish it with a release before the reinit, then "
+                    . 'migrate with this one.';
+                continue;
+            }
+            if ($row['checksum'] !== $r['checksum']) {
+                $problems[] = "{$label} was applied here with other files than {$reinit->label()} replaces "
+                    . "(checksum {$row['checksum']} → {$r['checksum']}): this database went another way — another "
+                    . 'branch, an edited version. It cannot take the reinit.';
+                continue;
+            }
+            $have = $label;
+        }
+        if ($missing !== []) {
+            $last = $listed[count($listed) - 1];
+            $gone = count($missing) > 4
+                ? "{$missing[0]} … " . end($missing) . ' (' . count($missing) . ')'
+                : implode(', ', $missing);
+            $problems[] = isset($rows[$last['version']])
+                ? "{$reinit->label()} replaces {$gone}, which this database never applied — it went another way. "
+                    . 'It cannot take the reinit.'
+                : "{$reinit->label()} replaces the versions up to {$last['version']}_{$last['name']}, and this "
+                    . 'database is at ' . ($have ?? 'none of them') . ": {$gone} "
+                    . (count($missing) === 1 ? 'is' : 'are') . ' gone with the reinit. Bring it to '
+                    . "{$last['version']} with a release before the reinit first, then migrate with this one.";
+        }
         return $problems;
     }
 
@@ -418,6 +541,9 @@ final class SchemaMigrator
             $checks[] = [end($versions), SchemaModel::fold($versions)];
         } else {
             foreach ($this->pending($versions, $rows) as $v) {
+                if ($v->isReinit()) {
+                    continue;       // a checkpoint builds nothing
+                }
                 $checks[] = [$v, SchemaModel::fold(array_slice($versions, 0, array_search($v, $versions, true) + 1))];
             }
         }
