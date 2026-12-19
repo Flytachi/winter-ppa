@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.4] — 2026-12-19
+
+### Fixed
+
+- **PostgreSQL: a CHECK or a foreign key named past 63 bytes failed its version.** The server
+  cuts an identifier at 63 bytes without a word, so the constraint was made as
+  `chk_transaction_refund_products_8ed2…389` while the model had `…3897`; the check after the
+  version found one missing and one unknown, and the version rolled back. A generated
+  `chk_<table>_<md5>` passes 63 with a table name of 27 characters, `fk_<table>_<column>` with
+  long enough names. Both are now brought inside the limit as index names already were
+  (`NameValidator::fit()`): the start of the name and the crc32b of the whole of it — 63 bytes on
+  PostgreSQL, 64 elsewhere. Names within the limit do not change.
+- ⚠️ **A database made by `call db migrate` of 4.x with such a name** has the server-cut one: the
+  next snapshot does not see it, `baseline` does not match it until the constraint is renamed by
+  hand to the new name (`ALTER TABLE … RENAME CONSTRAINT`).
+
 ## [2.0.3] — 2026-12-04
 
 ### Added
@@ -601,7 +617,8 @@ signatures. Console commands and applications calling those need no edit.
 **The connection pool mechanics** moved to `flytachi/winter-cpool`, where they are shared
 with `flytachi/winter-redis`.
 
-[Unreleased]: https://github.com/flytachi/winter-ppa/compare/v2.0.3...HEAD
+[Unreleased]: https://github.com/flytachi/winter-ppa/compare/v2.0.4...HEAD
+[2.0.4]: https://github.com/flytachi/winter-ppa/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/flytachi/winter-ppa/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/flytachi/winter-ppa/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/flytachi/winter-ppa/compare/v2.0.0...v2.0.1

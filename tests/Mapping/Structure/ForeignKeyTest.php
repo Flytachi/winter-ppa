@@ -114,4 +114,20 @@ final class ForeignKeyTest extends TestCase
         $fk = new ForeignKey('users', 'id', columnName: 'user_id');
         self::assertSame('user_id', $fk->columnName);
     }
+
+    /** PostgreSQL cuts an identifier at 63 bytes; the model must name it as the server will. */
+    public function test_default_name_over_postgres_limit_is_shortened_to_63(): void
+    {
+        $sql = (new ForeignKey('users', 'id'))
+            ->toSql('rcore.transaction_refund_products', 'source_sale_product_identifier_long', 'pgsql');
+        preg_match('/ADD CONSTRAINT (\w+)/', $sql, $m);
+        self::assertSame(63, strlen($m[1]));
+        self::assertStringStartsWith('fk_transaction_refund_products_source_sale', $m[1]);
+    }
+
+    public function test_default_name_within_limit_is_unchanged_on_pgsql(): void
+    {
+        $sql = (new ForeignKey('users', 'id'))->toSql('orders', 'user_id', 'pgsql');
+        self::assertStringContainsString('ADD CONSTRAINT fk_orders_user_id ', $sql);
+    }
 }

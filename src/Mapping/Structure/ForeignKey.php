@@ -28,8 +28,10 @@ final class ForeignKey implements StructureInterface
             $constraintName = $this->name;
         } else {
             $expName = explode('.', $tableName);
-            $constraintName = (count($expName) > 1 ? "fk_" . $expName[1] : "fk_{$tableName}")
-                . "_{$columnName}";
+            $constraintName = NameValidator::fit(
+                (count($expName) > 1 ? "fk_" . $expName[1] : "fk_{$tableName}") . "_{$columnName}",
+                $dialect
+            );
         }
         $onDelete = "ON DELETE " . $this->onDelete->value;
         $onUpdate = "ON UPDATE " . $this->onUpdate->value;

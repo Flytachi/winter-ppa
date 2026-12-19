@@ -57,4 +57,44 @@ final class CheckConstraintTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         new CheckConstraint('age > 0', name: 'bad-name');
     }
+
+    /**
+     * PostgreSQL cuts an identifier at 63 bytes without a word: the constraint was made under
+     * a name the model did not have, and the check after the version failed it. Regression:
+     * chk_transaction_refund_products_<md5> is 64.
+     */
+    public function test_auto_name_over_postgres_limit_is_shortened_to_63(): void
+    {
+        $sql = (new CheckConstraint('condition IN (1, 2)'))->toSql('rcore.transaction_refund_products', 'pgsql');
+        $name = self::nameOf($sql);
+        self::assertSame(63, strlen($name));
+        self::assertStringStartsWith('chk_transaction_refund_products_', $name);
+    }
+
+    public function test_shortened_names_of_two_expressions_differ(): void
+    {
+        $a = self::nameOf((new CheckConstraint('a > 0'))->toSql('transaction_refund_products', 'pgsql'));
+        $b = self::nameOf((new CheckConstraint('b > 0'))->toSql('transaction_refund_products', 'pgsql'));
+        self::assertNotSame($a, $b);
+    }
+
+    public function test_auto_name_within_limit_is_unchanged(): void
+    {
+        $expression = 'age >= 18';
+        $sql = (new CheckConstraint($expression))->toSql('transaction_sale_products', 'pgsql');
+        self::assertSame('chk_transaction_sale_products_' . md5($expression), self::nameOf($sql));
+    }
+
+    public function test_mysql_limit_is_64(): void
+    {
+        $sql = (new CheckConstraint('x > 0'))->toSql('transaction_refund_products', 'mysql');
+        self::assertSame('chk_transaction_refund_products_' . md5('x > 0'), self::nameOf($sql));
+        self::assertSame(64, strlen(self::nameOf($sql)));
+    }
+
+    private static function nameOf(string $sql): string
+    {
+        preg_match('/ADD CONSTRAINT (\w+)/', $sql, $m);
+        return $m[1];
+    }
 }

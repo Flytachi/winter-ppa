@@ -46,16 +46,7 @@ final class Index implements StructureInterface
             IndexType::UNIQUE => '_udx',
             IndexType::INDEX => '_idx',
         };
-        $nameSql = "{$cleanTableName}_{$baseName}{$suffix}";
-
-        $limit = $dialect === 'pgsql' ? 63 : 64;
-        if (strlen($nameSql) > $limit) {
-            // crc32b returns 8 hex chars; reserve 8 + 1 (underscore) so the
-            // truncated name fits exactly inside the identifier length limit.
-            $suffix = '_' . hash('crc32b', $nameSql);
-            $nameSql = substr($nameSql, 0, $limit - strlen($suffix)) . $suffix;
-        }
-        return $nameSql;
+        return NameValidator::fit("{$cleanTableName}_{$baseName}{$suffix}", $dialect);
     }
 
     /**
