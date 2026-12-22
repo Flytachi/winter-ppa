@@ -159,8 +159,13 @@ final class PpaConnectionPool
             $config = new $configClass();
             $config->setLogger(self::logger());
             $config->setUp();
-            self::$configs[$key] = $config;
-            self::logger()->debug("config registered: {$configClass} driver={$config->getDriver()}");
+            // setUp() may yield (it reads the environment, a file): another coroutine may
+            // have registered the config meanwhile, and that one stays — every caller
+            // must share one config object.
+            if (!isset(self::$configs[$key])) {
+                self::$configs[$key] = $config;
+                self::logger()->debug("config registered: {$configClass} driver={$config->getDriver()}");
+            }
         }
         return self::$configs[$key];
     }
@@ -588,28 +593,44 @@ final class PpaConnectionPool
     private static function pool(string $configClass): ConnectionPool
     {
         $key = base64_encode($configClass);
-        if (!isset(self::$pools[$key])) {
-            $config = self::getConfigDb($configClass);
-            $policy = $config instanceof PpaPoolConfigInterface
-                ? new PoolPolicy(
-                    maximumPoolSize: $config->getPoolMaxConnections(),
-                    connectionTimeout: $config->getPoolWaitTimeout(),
-                    keepaliveTime: $config->getKeepaliveTime(),
-                    idleTimeout: $config->getIdleTimeout(),
-                    minimumIdle: $config->getMinimumIdle(),
-                )
-                : new PoolPolicy(maximumPoolSize: self::DEFAULT_POOL_SIZE, connectionTimeout: 3.0);
-
-            self::logger()->debug("pool created: {$configClass} maxConnections={$policy->maximumPoolSize}");
-
-            self::$pools[$key] = new ConnectionPool(
-                new CdoConnectionFactory($configClass, self::logger()),
-                $policy,
-            );
-
-            // First pool in this worker — from here on there is something to report.
-            PoolTelemetry::arm();
+        if (isset(self::$pools[$key])) {
+            return self::$pools[$key];
         }
-        return self::$pools[$key];
+
+        // Whatever may yield comes before the pool is registered, never between the check
+        // and the registration. Building the config and writing a log record both may
+        // (a file write under Swoole's hooks waits on an AIO thread), and while one
+        // coroutine waited the others found no pool either: each built its own, only the
+        // last stayed registered, and the rest lived on unreachable — with their
+        // connections and their housekeeping timers, which shutdown() could not clear,
+        // so a stopping worker hung until Swoole killed it at max_wait_time.
+        $config = self::getConfigDb($configClass);
+        $policy = $config instanceof PpaPoolConfigInterface
+            ? new PoolPolicy(
+                maximumPoolSize: $config->getPoolMaxConnections(),
+                connectionTimeout: $config->getPoolWaitTimeout(),
+                keepaliveTime: $config->getKeepaliveTime(),
+                idleTimeout: $config->getIdleTimeout(),
+                minimumIdle: $config->getMinimumIdle(),
+            )
+            : new PoolPolicy(maximumPoolSize: self::DEFAULT_POOL_SIZE, connectionTimeout: 3.0);
+
+        // Another coroutine may have registered it while this one waited. A pool that
+        // loses the race is only an object: it opens nothing and arms no timer before its
+        // first borrow.
+        if (isset(self::$pools[$key])) {
+            return self::$pools[$key];
+        }
+        $pool = new ConnectionPool(
+            new CdoConnectionFactory($configClass, self::logger()),
+            $policy,
+        );
+        self::$pools[$key] = $pool;
+
+        // First pool in this worker — from here on there is something to report.
+        PoolTelemetry::arm();
+        self::logger()->debug("pool created: {$configClass} maxConnections={$policy->maximumPoolSize}");
+
+        return $pool;
     }
 }

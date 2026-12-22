@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.5] — 2026-12-22
+
+### Fixed
+
+- **A worker stopped after concurrent first queries no longer hangs until it is killed
+  (`worker exit timeout, forced termination`).** The first queries of a worker found no pool
+  together, and while one waited on a log record — a file write under Swoole's hooks
+  yields — the others built pools of their own: one per concurrent query, only the last
+  registered. The rest stayed unreachable, each with its connections (more than
+  `maxConnections` to the database) and, since winter-cpool 1.1.0 made housekeeping the
+  default, its 30-second housekeeping timer. `shutdown()` could not clear those timers,
+  so a stopping worker waited out `max_wait_time` and was force-killed. Everything that
+  may yield now happens before the pool is registered, and a coroutine that loses the race
+  takes the pool already there; a config is registered once the same way.
+
 ## [2.0.4] — 2026-12-19
 
 ### Fixed
@@ -617,7 +632,8 @@ signatures. Console commands and applications calling those need no edit.
 **The connection pool mechanics** moved to `flytachi/winter-cpool`, where they are shared
 with `flytachi/winter-redis`.
 
-[Unreleased]: https://github.com/flytachi/winter-ppa/compare/v2.0.4...HEAD
+[Unreleased]: https://github.com/flytachi/winter-ppa/compare/v2.0.5...HEAD
+[2.0.5]: https://github.com/flytachi/winter-ppa/compare/v2.0.4...v2.0.5
 [2.0.4]: https://github.com/flytachi/winter-ppa/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/flytachi/winter-ppa/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/flytachi/winter-ppa/compare/v2.0.1...v2.0.2
